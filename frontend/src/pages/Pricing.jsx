@@ -17,11 +17,13 @@ const LIMITS = [
   { label: 'API keys', key: 'api_keys' },
   { label: 'Storage', key: 'storage_mb', format: storage },
   { label: 'Storage per workspace', key: 'workspace_storage_mb', format: storage },
+  { label: 'Memory per workspace', key: 'workspace_memory_mb', format: storage, unset: 'Default' },
   { label: 'Retention', key: 'retention_days', format: (days) => `${days} ${days === 1 ? 'day' : 'days'}` },
 ];
 
-function limitValue(plan, { key, format }) {
+function limitValue(plan, { key, format, unset }) {
   const value = key === 'retention_days' ? plan.retention_days : plan.limits[key];
+  if (unset && !value) return unset;
   if (value === null) return 'Unlimited';
   return format ? format(value) : value.toLocaleString();
 }

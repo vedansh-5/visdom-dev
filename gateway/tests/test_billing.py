@@ -16,6 +16,7 @@ def test_list_plans(client):
         "api_keys": 2,
         "storage_mb": 1024,
         "workspace_storage_mb": 1024,
+        "workspace_memory_mb": 512,
     }
     assert pro["price"] == 20
     assert pro["limits"]["members"] is None
@@ -26,6 +27,7 @@ def test_list_plans(client):
         "api_keys": None,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": 2048,
     }
     assert enterprise["features"] == [
         "Unlimited workspaces", "Unlimited members", "Unlimited storage",
@@ -334,6 +336,7 @@ def test_null_means_unlimited():
         "api_keys": 5,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": None,
     }
     assert validate_limits(limits) == {
         "workspaces": None,
@@ -341,6 +344,7 @@ def test_null_means_unlimited():
         "api_keys": 5,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": None,
     }
 
 
@@ -409,6 +413,7 @@ def test_a_bad_limit_in_a_stored_plan_allows_nothing(client, make_user, db_sessi
         "api_keys": None,
         "storage_mb": 0,
         "workspace_storage_mb": 0,
+        "workspace_memory_mb": 0,
     }
     refused = client.post(WORKSPACES, json={"name": "B", "slug": "broken-one"}, headers=user["headers"])
     assert refused.status_code == 402

@@ -94,6 +94,12 @@ policy, so one heavy workspace takes down its own instance for a few seconds
 instead of the whole machine. Plots not yet saved to disk there, at most the
 last 30 seconds, are lost.
 
+Inside an instance, each workspace is also held to its plan's memory limit
+(`VISDOM_WORKSPACE_MEMORY_MB` when the plan sets none). Visdom drops environments
+nobody has used for five minutes, which stay on disk, and refuses new plots in a
+workspace still over its limit. `docker compose logs visdom-1 | grep "memory
+budget"` shows the workspaces it had to trim.
+
 `docker stats --no-stream` shows how close each instance is.
 `docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' visdom-dev-visdom-1-1`
 says whether the last restart was the cap. Raise the cap in `.env` and run

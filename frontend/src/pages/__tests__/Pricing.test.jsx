@@ -92,6 +92,22 @@ describe('Pricing', () => {
     expect(table.getByText('14 days')).toBeVisible();
   });
 
+  it('shows each plan\'s memory per workspace, and the default where a plan sets none', async () => {
+    api.get.mockResolvedValue({
+      data: [
+        { ...plans[0], limits: { ...plans[0].limits, workspace_memory_mb: 512 } },
+        { ...plans[1], limits: { ...plans[1].limits, workspace_memory_mb: 2048 } },
+        { ...plans[2], limits: { ...plans[2].limits, workspace_memory_mb: null } },
+      ],
+    });
+    visit();
+    const table = within(await screen.findByRole('table', { name: 'Compare plans' }));
+    const cells = within(table.getByRole('rowheader', { name: 'Memory per workspace' }).closest('tr')).getAllByRole('cell');
+    expect(cells[0]).toHaveTextContent('512 MB');
+    expect(cells[1]).toHaveTextContent('2 GB');
+    expect(cells[2]).toHaveTextContent('Default');
+  });
+
   it('waits for session discovery before showing account-specific links', async () => {
     api.get.mockResolvedValue({ data: plans });
     useAuth.mockReturnValue({ user: null, loading: true });

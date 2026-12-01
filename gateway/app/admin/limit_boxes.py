@@ -9,8 +9,9 @@
 A plan's limits are stored as one JSON object, which is right for the data and
 wrong for a person typing it: a missing quote or a misspelt key is easy to make
 and hard to spot. The form shows a box for each limit instead. An empty box
-means unlimited, and what comes out the other side is the same object the rest
-of the code already checks and saves.
+means unlimited, except for memory, which is never unlimited: there it leaves
+the server's own default. What comes out the other side is the same object the
+rest of the code already checks and saves.
 """
 
 import wtforms
@@ -25,7 +26,10 @@ LABELS = {
     "api_keys": "API keys",
     "storage_mb": "Storage, all workspaces (MB)",
     "workspace_storage_mb": "Storage, one workspace (MB)",
+    "workspace_memory_mb": "Memory, one workspace (MB)",
 }
+
+PLACEHOLDERS = {"workspace_memory_mb": "Server default"}
 
 
 class LimitBoxes:
@@ -45,7 +49,8 @@ class LimitBoxes:
                 '<label class="ap-limit">'
                 f'<span class="ap-limit-name">{escape(LABELS.get(key, key))}</span>'
                 f'<input class="form-control" type="number" min="0" step="1" inputmode="numeric" '
-                f'name="{escape(field.name)}-{escape(key)}" value="{escape(shown)}" placeholder="Unlimited">'
+                f'name="{escape(field.name)}-{escape(key)}" value="{escape(shown)}" '
+                f'placeholder="{escape(PLACEHOLDERS.get(key, "Unlimited"))}">'
                 "</label>"
             )
         return Markup(f'<div class="ap-limits{invalid}">{"".join(boxes)}</div>')

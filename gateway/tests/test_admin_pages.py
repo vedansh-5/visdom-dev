@@ -1338,6 +1338,7 @@ TEAM_LIMITS = {
     "api_keys": 4,
     "storage_mb": 2048,
     "workspace_storage_mb": 1024,
+    "workspace_memory_mb": 512,
 }
 
 

@@ -18,7 +18,7 @@ from app.dependencies import (
     get_db,
 )
 from app.models import APIKey, Membership, User, Workspace
-from app.usage import storage_refusal
+from app.usage import storage_refusal, workspace_memory_limit
 
 router = APIRouter(prefix="/visdom", tags=["visdom"])
 
@@ -32,6 +32,7 @@ class VisdomResolveResponse(BaseModel):
     role: str
     allowed: bool
     storage_full: Optional[str] = None
+    memory_limit: Optional[int] = None
 
 
 def _lookup_workspace(db: Session, workspace_slug: str) -> Workspace:
@@ -98,7 +99,8 @@ def resolve_workspace(
     workspace's id and the key owner's role, validating the key's workspace-scope
     binding and active membership. The role lets visdom map viewer to read-only,
     and ``storage_full`` says why new plots are refused once the owner's plan is
-    out of storage.
+    out of storage. ``memory_limit`` is how many bytes visdom may hold in memory
+    for the workspace under that plan.
     """
     workspace = _lookup_workspace(db, payload.workspace_slug)
     enforce_api_key_workspace_scope(db, key_record, workspace.id)
@@ -108,6 +110,7 @@ def resolve_workspace(
         role=role,
         allowed=True,
         storage_full=storage_refusal(db, workspace),
+        memory_limit=workspace_memory_limit(db, workspace),
     )
 
 
@@ -130,4 +133,5 @@ def resolve_session(
         role=role,
         allowed=True,
         storage_full=storage_refusal(db, workspace),
+        memory_limit=workspace_memory_limit(db, workspace),
     )

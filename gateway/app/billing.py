@@ -29,7 +29,7 @@ from app.models import Plan
 
 DEFAULT_TIER = "free"
 
-LIMIT_KEYS = ("workspaces", "members", "api_keys", "storage_mb", "workspace_storage_mb")
+LIMIT_KEYS = ("workspaces", "members", "api_keys", "storage_mb", "workspace_storage_mb", "workspace_memory_mb")
 
 PLAN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
@@ -45,6 +45,7 @@ DEFAULT_PLANS = [
             "api_keys": 2,
             "storage_mb": 1024,
             "workspace_storage_mb": 1024,
+            "workspace_memory_mb": 512,
         },
         "retention_days": 7,
         "features": [
@@ -66,6 +67,7 @@ DEFAULT_PLANS = [
             "api_keys": 20,
             "storage_mb": 10240,
             "workspace_storage_mb": 5120,
+            "workspace_memory_mb": 1024,
         },
         "retention_days": 90,
         "features": [
@@ -88,6 +90,7 @@ DEFAULT_PLANS = [
             "api_keys": None,
             "storage_mb": None,
             "workspace_storage_mb": None,
+            "workspace_memory_mb": 2048,
         },
         "retention_days": None,
         "features": [
