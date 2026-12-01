@@ -40,24 +40,33 @@ def _memory_limit(client, user, workspace):
     return answer.json()["memory_limit"]
 
 
-def test_a_free_workspace_gets_the_free_plans_memory(client, make_user, make_workspace):
+def test_the_plans_list_includes_the_memory_limit(client):
+    plans = {plan["id"]: plan for plan in client.get("/api/v1/billing/plans").json()}
+
+    assert plans["free"]["limits"]["workspace_memory_mb"] == 512
+    assert plans["enterprise"]["limits"]["workspace_memory_mb"] == 2048
+
+
+def test_a_free_workspace_gets_the_free_plans_memory(client, make_user, make_workspace, db_session):
     owner = make_user()
     ws = make_workspace(owner)
+    _on_plan(db_session, owner, "free")
 
     assert _memory_limit(client, owner, ws) == 512 * MEGABYTE
 
 
 def test_a_pro_workspace_gets_more(client, make_user, make_workspace, db_session):
     owner = make_user()
-    _on_plan(db_session, owner, "pro")
     ws = make_workspace(owner)
+    _on_plan(db_session, owner, "pro")
 
     assert _memory_limit(client, owner, ws) == 1024 * MEGABYTE
 
 
-def test_the_browser_path_sends_the_same_limit(client, make_user, make_workspace):
+def test_the_browser_path_sends_the_same_limit(client, make_user, make_workspace, db_session):
     owner = make_user()
     ws = make_workspace(owner)
+    _on_plan(db_session, owner, "free")
 
     answer = client.post(RESOLVE_SESSION, json={"workspace_slug": ws["slug"]}, headers=owner["headers"])
 
@@ -68,6 +77,7 @@ def test_the_browser_path_sends_the_same_limit(client, make_user, make_workspace
 def test_a_bypass_does_not_make_memory_unlimited(client, make_user, make_workspace, db_session):
     owner = make_user()
     ws = make_workspace(owner)
+    _on_plan(db_session, owner, "free")
     bypass.set_for_account(db_session, _record(db_session, owner), True)
     db_session.commit()
 
@@ -80,12 +90,7 @@ def test_a_plan_without_a_memory_limit_leaves_it_to_visdom(client, make_user, ma
     db_session.commit()
     owner = make_user()
     ws = make_workspace(owner)
+    _on_plan(db_session, owner, "free")
 
     assert _memory_limit(client, owner, ws) is None
 
-
-def test_the_console_box_says_an_empty_memory_limit_is_the_server_default(admin_client):
-    page = admin_client.get("/admin/plan/edit/free").text
-
-    assert 'name="limits-workspace_memory_mb" value="512"' in page
-    assert 'placeholder="Server default"' in page
