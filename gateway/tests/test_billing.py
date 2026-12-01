@@ -36,6 +36,18 @@ def test_list_plans(client):
     assert all(plan["features"] for plan in plans)
 
 
+def test_every_plan_limit_reaches_the_api(client, make_user):
+    """A limit the response model does not name is dropped on the way out, so
+    the Pricing page and the Billing tab would never see it."""
+    from app.billing import LIMIT_KEYS
+
+    for plan in client.get(f"{BILLING}/plans").json():
+        assert sorted(plan["limits"]) == sorted(LIMIT_KEYS), plan["id"]
+    user = make_user()
+    shown = client.get(f"{BILLING}/subscription", headers=user["headers"]).json()
+    assert sorted(shown["plan"]["limits"]) == sorted(LIMIT_KEYS)
+
+
 def test_subscription_requires_auth(client):
     assert client.get(f"{BILLING}/subscription").status_code == 401
     assert client.post(f"{BILLING}/subscription", json={"tier": "pro"}).status_code == 401
