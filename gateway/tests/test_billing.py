@@ -16,6 +16,7 @@ def test_list_plans(client):
         "api_keys": 2,
         "storage_mb": 1024,
         "workspace_storage_mb": 1024,
+        "workspace_memory_mb": 512,
     }
     assert pro["price"] == 20
     assert pro["limits"]["members"] is None
@@ -26,12 +27,25 @@ def test_list_plans(client):
         "api_keys": None,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": 2048,
     }
     assert enterprise["features"] == [
         "Unlimited workspaces", "Unlimited members", "Unlimited storage",
         "Unlimited retention", "Dedicated support",
     ]
     assert all(plan["features"] for plan in plans)
+
+
+def test_every_plan_limit_reaches_the_api(client, make_user):
+    """A limit the response model does not name is dropped on the way out, so
+    the Pricing page and the Billing tab would never see it."""
+    from app.billing import LIMIT_KEYS
+
+    for plan in client.get(f"{BILLING}/plans").json():
+        assert sorted(plan["limits"]) == sorted(LIMIT_KEYS), plan["id"]
+    user = make_user()
+    shown = client.get(f"{BILLING}/subscription", headers=user["headers"]).json()
+    assert sorted(shown["plan"]["limits"]) == sorted(LIMIT_KEYS)
 
 
 def test_subscription_requires_auth(client):
@@ -334,6 +348,7 @@ def test_null_means_unlimited():
         "api_keys": 5,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": None,
     }
     assert validate_limits(limits) == {
         "workspaces": None,
@@ -341,6 +356,7 @@ def test_null_means_unlimited():
         "api_keys": 5,
         "storage_mb": None,
         "workspace_storage_mb": None,
+        "workspace_memory_mb": None,
     }
 
 
@@ -409,6 +425,7 @@ def test_a_bad_limit_in_a_stored_plan_allows_nothing(client, make_user, db_sessi
         "api_keys": None,
         "storage_mb": 0,
         "workspace_storage_mb": 0,
+        "workspace_memory_mb": 0,
     }
     refused = client.post(WORKSPACES, json={"name": "B", "slug": "broken-one"}, headers=user["headers"])
     assert refused.status_code == 402

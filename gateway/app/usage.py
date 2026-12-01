@@ -18,7 +18,7 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app import bypass, invites
-from app.billing import LIMIT_KEYS, get_plan
+from app.billing import LIMIT_KEYS, get_plan, limit_for
 from app.models import APIKey, Membership, User, Workspace, WorkspaceInvite, WorkspaceUsageHour, utcnow
 
 
@@ -263,6 +263,20 @@ def workspace_storage_limit(db: Session, workspace: Workspace) -> int | None:
         return None
     limit_mb = allowance(db, owner, "workspace_storage_mb")
     return None if limit_mb is None else limit_mb * MEGABYTE
+
+
+def workspace_memory_limit(db: Session, workspace: Workspace) -> int | None:
+    """Bytes of memory visdom may hold for one workspace under its owner's plan.
+
+    Read from the plan itself rather than through the bypass, which lifts what
+    an account may create; memory is never unlimited. ``None`` leaves visdom to
+    its own default.
+    """
+    owner = workspace.creator
+    if owner is None:
+        return None
+    limit_mb = limit_for(db, owner.tier, "workspace_memory_mb")
+    return limit_mb * MEGABYTE if limit_mb else None
 
 
 def storage_refusal(db: Session, workspace: Workspace) -> str | None:

@@ -1338,6 +1338,7 @@ TEAM_LIMITS = {
     "api_keys": 4,
     "storage_mb": 2048,
     "workspace_storage_mb": 1024,
+    "workspace_memory_mb": 512,
 }
 
 
@@ -1436,6 +1437,13 @@ def test_the_plan_form_shows_a_box_for_each_limit(admin_client):
     assert 'name="limits-workspaces" value=""' in unlimited
 
 
+def test_an_empty_memory_box_says_it_is_the_server_default(admin_client):
+    page = admin_client.get("/admin/plan/edit/free").text
+
+    assert 'name="limits-workspace_memory_mb" value="512"' in page
+    assert 'placeholder="Server default"' in page
+
+
 def test_a_plan_with_a_missing_limit_is_refused(admin_client):
     from app.models import Plan
 
@@ -1480,6 +1488,7 @@ def test_editing_a_plan_changes_its_limits_but_never_its_id(admin_client):
                     "api_keys": 20,
                     "storage_mb": 10240,
                     "workspace_storage_mb": 5120,
+                    "workspace_memory_mb": 1024,
                 }
             ),
         },

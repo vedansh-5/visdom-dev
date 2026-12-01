@@ -151,6 +151,7 @@ class PlanLimits(BaseModel):
     api_keys: Optional[int] = None
     storage_mb: Optional[int] = None
     workspace_storage_mb: Optional[int] = None
+    workspace_memory_mb: Optional[int] = None
 
 
 class PlanResponse(BaseModel):

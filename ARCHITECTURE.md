@@ -226,6 +226,7 @@ flowchart LR
     C -- "workspaces, API keys" --> R402[402 on create]
     C -- "members" --> R402b[402 on invite or approve]
     C -- "storage" --> R402c[402 on write, via resolve]
+    PL -- "memory per workspace" --> VM[visdom drops idle envs,<br/>then refuses writes]
     C -- "retention days" --> SW[retention sweep]
     BY[limit bypass<br/>one account, or everyone] -. lifts all .-> C
 ```
@@ -235,6 +236,9 @@ flowchart LR
   would read as unlimited. `None` means unlimited.
 - Limits are checked **when something is created**, not as an audit. Lowering
   a limit stops new creation and leaves what exists alone.
+- Memory per workspace is the exception: it is sent to visdom with every
+  resolve, and visdom enforces it. It is never unlimited, and the bypass does
+  not lift it; a plan without one gets `VISDOM_WORKSPACE_MEMORY_MB`.
 - Limit checks lock the account row first, so two requests at the last slot
   cannot both get through.
 - A superadmin can lift every limit for one account, or for everyone at once
