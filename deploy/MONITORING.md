@@ -86,6 +86,19 @@ If it fires, `docker compose logs gateway | grep "usage sample"` says why, and
 `docker compose restart gateway` starts it again. Usage from the gap is lost
 only for instances that also restarted, since the rest keep counting.
 
+## Visdom memory
+
+Each visdom instance is capped at `VISDOM_MEM_LIMIT` (2560m by default). An
+instance that reaches it is stopped by Docker and restarted by its restart
+policy, so one heavy workspace takes down its own instance for a few seconds
+instead of the whole machine. Plots not yet saved to disk there, at most the
+last 30 seconds, are lost.
+
+`docker stats --no-stream` shows how close each instance is.
+`docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' visdom-dev-visdom-1-1`
+says whether the last restart was the cap. Raise the cap in `.env` and run
+`docker compose up -d` if an instance keeps reaching it.
+
 ## What is still not watched
 
 - **The public certificate's expiry.** Whatever terminates HTTPS in front of the

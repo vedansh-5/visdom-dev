@@ -16,6 +16,8 @@ x-visdom: &visdom
   image: visdom-dev-visdom:local
   restart: unless-stopped
   logging: *logging
+  mem_limit: ${VISDOM_MEM_LIMIT:-2560m}
+  memswap_limit: ${VISDOM_MEM_LIMIT:-2560m}
   ulimits:
     nofile:
       soft: 65535
