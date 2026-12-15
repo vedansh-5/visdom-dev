@@ -1,6 +1,6 @@
 /* Copyright 2017-present, The Visdom Authors */
 import { useState } from 'react';
-import { Building2, ChevronDown } from 'lucide-react';
+import { Layers, ChevronDown } from 'lucide-react';
 import SelectWorkspaceModal from './SelectWorkspaceModal';
 
 const WorkspaceSwitcher = ({ workspaces, activeWorkspace, onSwitch, onCreated, onWorkspaceUpdated }) => {
@@ -9,7 +9,7 @@ const WorkspaceSwitcher = ({ workspaces, activeWorkspace, onSwitch, onCreated, o
   return (
     <div className="gc-ws-switcher">
       <button className="gc-ws-trigger" onClick={() => setShowSelect(true)} type="button">
-        <Building2 size={14} />
+        <Layers size={14} aria-hidden="true" />
         <span className="gc-ws-trigger-label">
           {activeWorkspace ? activeWorkspace.name : 'Select workspace'}
         </span>
