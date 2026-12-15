@@ -4,19 +4,18 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The staff admin panel, mounted on its own route with its own login."""
+"""The staff admin panel, mounted on its own route."""
 
 import asyncio
 import base64
-import functools
+import hmac
 import logging
 import os
-import secrets
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import get_args
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import wtforms
 from sqladmin import Admin, BaseView, ModelView, expose
@@ -31,9 +30,11 @@ from app import account_deletion, billing, bypass, payments
 from app import email as outbound
 from app.admin import activity, janitor, leftovers, permissions, roles, wording
 from app.admin.audit import StaffAuditBackend, remember
+from app.admin.identity import STAFF_SESSION_COOKIE, active_staff, lock_confirmed_user, lock_user
 from app.admin.limit_boxes import FeatureLines, LimitsField
 from app.config import settings
 from app.database import SessionLocal, engine
+from app.dependencies import user_for_access_token
 from app.models import (
     AdminAction,
     AdminUser,
@@ -43,13 +44,14 @@ from app.models import (
     Membership,
     Plan,
     SharedLink,
+    Subscription,
     User,
     Workspace,
     WorkspaceInvite,
     utcnow,
 )
 from app.schemas.workspace import RoleLiteral
-from app.security import get_password_hash, verify_password
+from app.security import get_password_hash
 
 SESSION_KEY = "admin_user"
 ROLE_KEY = "admin_role"
@@ -60,67 +62,70 @@ MIN_SET_PASSWORD = 12
 DANGEROUS_ENVIRONMENTS = ("prod", "production", "live")
 
 
-@functools.lru_cache(maxsize=1)
-def _placeholder_hash():
-    """A hash no password matches, checked when there is no account to check.
+class StaffPanel(Admin):
+    async def login(self, request: Request):
+        return RedirectResponse(request.url_for("admin:index").path, status_code=303)
 
-    Refusing an unknown email then costs the same as refusing a wrong password,
-    so the time a sign-in takes does not say which emails are staff accounts.
-    """
-    return get_password_hash(secrets.token_urlsafe(32))
+    async def logout(self, request: Request):
+        return await self.templates.TemplateResponse(request, "sqladmin/sign_out.html")
+
+
+def _return_path(request: Request):
+    if request.method == "GET":
+        target = request.url.path
+        if request.url.query:
+            target += "?" + request.url.query
+        return target
+    page = urlsplit(request.headers.get("referer") or "")
+    base = request.url_for("admin:index").path
+    if page.netloc == request.url.netloc and page.path.startswith(base):
+        return page.path + ("?" + page.query if page.query else "")
+    return base
 
 
 class StaffAuth(AuthenticationBackend):
     def __init__(self, secret_key, path="/admin"):
-        super().__init__(secret_key=secret_key, https_only=settings.COOKIE_SECURE, path=path)
-
-    async def login(self, request: Request) -> bool:
-        form = await request.form()
-        email = (form.get("username") or "").strip().lower()
-        password = form.get("password") or ""
-        db = SessionLocal()
-        try:
-            admin = db.query(AdminUser).filter(AdminUser.email == email).first()
-            known = admin is not None and admin.is_active
-            matches = verify_password(password, admin.password_hash if known else _placeholder_hash())
-            if not (known and matches):
-                logging.info("admin login refused for %s", email)
-                return False
-            admin.last_login_at = utcnow()
-            db.commit()
-            request.session.update(
-                {SESSION_KEY: str(admin.id), ROLE_KEY: admin.role, EMAIL_KEY: admin.email}
-            )
-            logging.info("admin login for %s as %s", email, admin.role)
-            return True
-        finally:
-            db.close()
-
-    async def logout(self, request: Request) -> bool:
-        request.session.clear()
-        return True
+        # Older workers used their signed cookie alone to authenticate staff.
+        shared_login_key = hmac.digest(secret_key.encode(), b"visdom/staff-shared-login", "sha256").hex()
+        super().__init__(
+            secret_key=shared_login_key,
+            session_cookie=STAFF_SESSION_COOKIE,
+            https_only=settings.COOKIE_SECURE,
+            path=path,
+        )
 
     async def authenticate(self, request: Request):
-        admin_id = request.session.get(SESSION_KEY)
-        if not admin_id:
-            return RedirectResponse(request.url_for("admin:login"), status_code=302)
-        try:
-            admin_key = uuid.UUID(str(admin_id))
-        except ValueError:
-            request.session.clear()
-            return RedirectResponse(request.url_for("admin:login"), status_code=302)
-        db = SessionLocal()
-        try:
-            admin = db.query(AdminUser).filter(AdminUser.id == admin_key).first()
-            if admin is None or not admin.is_active:
+        with SessionLocal() as db:
+            user = user_for_access_token(db, request.cookies.get("session_token"))
+            if user is None:
                 request.session.clear()
-                return RedirectResponse(request.url_for("admin:login"), status_code=302)
-            request.session[ROLE_KEY] = admin.role
-            request.session[EMAIL_KEY] = admin.email
-            request.session[permissions.GRANTS_KEY] = permissions.held_by(db, admin)
-        finally:
-            db.close()
+                target = _return_path(request)
+                return RedirectResponse("/login?" + urlencode({"next": target}), status_code=303)
+
+            admin = active_staff(db, user.id)
+            if not user.is_active or user.trashed_at or user.deletion_requested_at or admin is None:
+                request.session.clear()
+                request.state.staff_login_url = "/login?" + urlencode({"next": _return_path(request)})
+                raise HTTPException(status_code=403, detail="Staff access is required.")
+
+            if request.session.get(SESSION_KEY) != str(admin.id):
+                request.session.clear()
+            request.session.update({
+                SESSION_KEY: str(admin.id),
+                ROLE_KEY: admin.role,
+                EMAIL_KEY: admin.email,
+                permissions.GRANTS_KEY: permissions.held_by(db, admin),
+            })
         return True
+
+
+def _same_origin(request: Request) -> bool:
+    """Accept staff form submissions from the origin that served the panel."""
+    expected = f"{request.url.scheme}://{request.url.netloc}"
+    origin = request.headers.get("origin")
+    if origin is not None:
+        return origin == expected
+    return request.headers.get("referer", "").startswith(expected + "/")
 
 
 class RoleScopedView(ModelView):
@@ -282,8 +287,7 @@ class UserAdmin(ChangeableView, model=User):
 
         ``password_hash`` is not nullable, so sqladmin gives it a required
         validator, and every ordinary save of an account would then demand a
-        new password before it would go through. Nothing else on this form is
-        write-only, so the rule is dropped here rather than in the converter.
+        new password before it would go through.
         """
         form = await super().scaffold_form(rules)
         field = form.password_hash
@@ -297,28 +301,30 @@ class UserAdmin(ChangeableView, model=User):
     async def on_model_change(
         self, data: dict, model, is_created: bool, request: Request
     ) -> None:
-        """Hash a submitted password, then refuse a plan staff may not assign.
+        """Hash a submitted password before the role check sees it.
 
-        The password field is optional and empty on every ordinary save, so a
-        blank one is dropped before the role check rather than being refused or
-        written over the current hash. A submitted one is hashed here, which is
-        the only place the plaintext exists, and bumps ``token_version`` so the
-        sessions the old password opened are closed.
-
-        Only a plan change is checked. An account already on an archived plan
-        keeps it, so saving that account for an unrelated reason, such as
-        suspending it, must not be refused for a plan nobody is changing.
+        The field is empty on every ordinary save, so a blank one is dropped
+        rather than refused or written over the current hash. A submitted one is
+        hashed here, the only place the plaintext exists, and bumps
+        ``token_version`` so the sessions the old password opened are closed.
         """
         submitted = data.get("password_hash") or ""
         chosen = submitted if submitted.strip() else ""
         if not chosen:
             data.pop("password_hash", None)
+        if not is_created:
+            # A staff trash or restore may have committed after this form loaded.
+            current = await asyncio.to_thread(lock_user, object_session(model), model.id)
+            if current is None:
+                raise HTTPException(status_code=404, detail="This account no longer exists.")
         if model.trashed_at is not None and data.get("is_active"):
             raise HTTPException(
                 status_code=400,
                 detail="This account is in the trash. Restore it from the Account trash page.",
             )
         await super().on_model_change(data, model, is_created, request)
+        if model.is_active and not data.get("is_active", True) and active_staff(object_session(model), model.id):
+            raise HTTPException(status_code=400, detail="Stop this person's staff access first.")
         if chosen:
             data["password_hash"] = get_password_hash(chosen)
             model.token_version = (model.token_version or 0) + 1
@@ -370,6 +376,8 @@ def _workspace_last_active(model, name):
     """Render how long ago the workspace was last written to."""
     snapshot = activity.known_snapshot()
     entry = snapshot["workspaces"].get(str(model.id))
+    if entry is not None and "last_active_at" not in entry:
+        return "unknown"
     last = entry.get("last_active_at") if entry else None
     if not last:
         return "never" if snapshot["answered"] else "unknown"
@@ -470,15 +478,11 @@ def _link_lines(model, name):
 
 
 def _workspace_size(model, name):
-    """Render how much disk a workspace is using.
-
-    Worth showing because nothing limits it. Image plots are base64 and orders
-    of magnitude heavier than line plots, so one account can fill the volume
-    without doing anything obviously wrong, and this is the only place that
-    would show it before the disk filled.
-    """
+    """Show the workspace's stored bytes when an instance reports its size."""
     snapshot = activity.known_snapshot()
     entry = snapshot["workspaces"].get(str(model.id))
+    if entry is not None and "bytes" not in entry:
+        return "unknown"
     size = entry.get("bytes") if entry else None
     if size is None:
         return "nothing yet" if snapshot["answered"] else "unknown"
@@ -511,24 +515,18 @@ def _workspace_traffic(model, name):
     entry = activity.known_activity().get(str(model.id)) or {}
     writes = entry.get("writes")
     pushes = entry.get("broadcasts")
-    if writes is None and pushes is None:
+    sent = entry.get("broadcast_bytes")
+    if writes is None and pushes is None and sent is None:
         return "not reported"
-    sent = entry.get("broadcast_bytes") or 0
-    return (
-        f"{writes or 0} writes, {pushes or 0} pushes"
-        f" ({_human_bytes(sent)}) since the instances started"
-    )
+    writes_text = f"{writes} writes" if writes is not None else "writes not reported"
+    pushes_text = f"{pushes} pushes" if pushes is not None else "pushes not reported"
+    sent_text = _human_bytes(sent) if sent is not None else "bytes not reported"
+    return f"{writes_text}, {pushes_text} ({sent_text}) since the instances started"
 
 
 def _workspace_created(model, name):
-    """Workspaces created before the created_at column existed have no true age.
-
-    The column was added nullable and never backfilled, because there was no
-    honest source to backfill it from. Saying so beats inventing a date.
-    """
-    if model.created_at is None:
-        return "before this was recorded"
-    return model.created_at.strftime("%Y-%m-%d %H:%M")
+    """Workspaces created before the created_at column existed have no true age."""
+    return model.created_at.strftime("%Y-%m-%d %H:%M") if model.created_at else "unknown"
 
 
 def _days_since(moment):
@@ -595,6 +593,7 @@ class WorkspaceAdmin(ChangeableView, model=Workspace):
     icon = "fa-solid fa-folder"
     category = "Workspaces"
     category_icon = "fa-solid fa-folder"
+    form_columns = [Workspace.is_active, Workspace.trashed_at]
     column_list = [
         Workspace.name,
         Workspace.slug,
@@ -621,8 +620,6 @@ class WorkspaceAdmin(ChangeableView, model=Workspace):
         "last_active": _workspace_last_active,
         "size": _workspace_size,
     }
-    form_columns = [Workspace.is_active, Workspace.trashed_at]
-
     column_searchable_list = [Workspace.name, Workspace.slug]
     column_sortable_list = [Workspace.name, Workspace.slug, Workspace.created_at]
     column_default_sort = (Workspace.created_at, True)
@@ -850,6 +847,13 @@ class APIKeyAdmin(ChangeableView, model=APIKey):
     column_sortable_list = [APIKey.created_at, APIKey.last_used_at]
     form_columns = [APIKey.is_active]
 
+    async def on_model_change(self, data: dict, model, is_created: bool, request: Request) -> None:
+        """Clear the previous notice when staff reactivate a key."""
+        await super().on_model_change(data, model, is_created, request)
+        if not model.is_active and data.get("is_active"):
+            model.owner_notified_at = None
+            model.revoke_after = None
+
 
 class ContactMessageAdmin(ChangeableView, model=ContactMessage):
     name = "Contact message"
@@ -884,53 +888,39 @@ class WorkspaceInviteAdmin(RoleScopedView, model=WorkspaceInvite):
     column_searchable_list = [WorkspaceInvite.email]
 
 
-class SharedLinkAdmin(RoleScopedView, model=SharedLink):
-    name = "Shared link"
-    name_plural = "Shared links"
-    icon = "fa-solid fa-link"
-    category = "Access"
-    category_icon = "fa-solid fa-key"
-    column_list = [
-        SharedLink.workspace,
-        SharedLink.role,
-        SharedLink.invite_email,
-        SharedLink.expires_at,
-    ]
-    column_labels = {SharedLink.workspace: "Workspace", SharedLink.invite_email: "Issued to"}
-    column_formatters = {
-        SharedLink.workspace: lambda m, a: _slug_of(m.workspace),
-        SharedLink.expires_at: _to_the_minute("expires_at", "never"),
-    }
-    column_details_exclude_list = [SharedLink.password_hash]
-
-
 def _other_active_superadmins(db, admin):
     """Superadmins other than this one who can still sign in.
 
-    Locked while it is read, for the same reason the workspace admin check is:
-    two staff stopping the last two superadmins at once would each see the
-    other and both be let through, leaving a console nobody can open.
+    Lock the staff rows in order. Each editor already holds a different
+    dashboard account lock, so trying to lock those rows again would deadlock.
     """
     superadmins = (
         db.query(AdminUser)
+        .join(User, User.id == AdminUser.user_id)
         .filter(
+            User.is_active.is_(True),
+            User.deletion_requested_at.is_(None),
+            User.trashed_at.is_(None),
+            User.plot_removal_started_at.is_(None),
             AdminUser.role == roles.SUPERADMIN,
             AdminUser.is_active.is_(True),
         )
         .order_by(AdminUser.id)
-        .with_for_update()
+        .with_for_update(of=AdminUser)
         .all()
     )
     return [other for other in superadmins if other.id != admin.id]
 
 
 def _plan_standing(model, _attr):
+    """Show whether the billing catalog lists or accepts this plan."""
     if model.archived_at is not None:
         return "archived"
     return "public" if model.is_public else "hidden"
 
 
 def _plan_limits(model, _attr):
+    """Summarize workspace, member, and key limits for the plan list."""
     limits = model.limits or {}
 
     def one(key, singular, plural):
@@ -1081,11 +1071,16 @@ class PlanAdmin(RoleScopedView, model=Plan):
             allowed = roles.editable_fields(role, self.model.__name__)
             if not allowed:
                 raise HTTPException(status_code=403, detail="Your role cannot change plans.")
+            plan_id = model.id
             data.pop("id", None)
             for key in list(data):
                 if key not in allowed:
                     data.pop(key)
 
+        if plan_id == billing.DEFAULT_TIER and data.get("archived_at") is not None:
+            raise HTTPException(
+                status_code=400, detail="The default plan is assigned to new accounts and cannot be archived."
+            )
         if not (data.get("name") or "").strip() and (is_created or "name" in data):
             raise HTTPException(status_code=400, detail="A plan needs a name.")
         try:
@@ -1146,22 +1141,18 @@ class AdminUserAdmin(RoleScopedView, model=AdminUser):
         AdminUser.last_login_at: _to_the_minute("last_login_at", "never"),
     }
     column_details_exclude_list = [AdminUser.password_hash]
-    form_columns = [
-        AdminUser.email,
-        AdminUser.role,
-        AdminUser.password_hash,
-        AdminUser.is_active,
-    ]
-    form_create_rules = ["email", "role", "password_hash"]
+    form_include_pk = True
+    form_columns = [AdminUser.email, AdminUser.role, AdminUser.user_id, AdminUser.is_active]
+    form_create_rules = ["email", "role", "user_id"]
     form_edit_rules = ["is_active"]
-    form_overrides = {"role": wtforms.SelectField, "password_hash": wtforms.PasswordField}
+    form_overrides = {"role": wtforms.SelectField}
     form_args = {
         "email": {"validators": [wtforms.validators.Email()]},
         "role": {"choices": [(name, name) for name in roles.ROLES]},
-        "password_hash": {
-            "label": "Password",
-            "description": f"At least {MIN_SET_PASSWORD} characters. Shown to nobody after this.",
-            "validators": [wtforms.validators.Length(min=MIN_SET_PASSWORD)],
+        "user_id": {
+            "label": "Dashboard account ID",
+            "description": "Confirm this ID directly with the staff member before granting access.",
+            "validators": [wtforms.validators.DataRequired()],
         },
     }
 
@@ -1173,58 +1164,58 @@ class AdminUserAdmin(RoleScopedView, model=AdminUser):
     async def check_can_edit(self, request: Request, model) -> bool:
         return roles.can_change(request.session.get(ROLE_KEY), self.model.__name__)
 
-    async def on_model_change(
-        self, data: dict, model, is_created: bool, request: Request
-    ) -> None:
-        """Creating checks the whole form. Editing may only stop an account."""
-        remember(request, data, model, is_created)
-        role = request.session.get(ROLE_KEY)
-        if not is_created:
-            self._check_edit(data, model, role)
-            return
-
-        if not roles.can_add(role, self.model.__name__):
+    async def insert_model(self, request: Request, data: dict):
+        """Validate the link and insert it while the same transaction holds the account lock."""
+        if not roles.can_add(request.session.get(ROLE_KEY), self.model.__name__):
             raise HTTPException(status_code=403, detail="Your role cannot add staff.")
-
-        data["email"] = (data.get("email") or "").strip().lower()
-        if not data["email"]:
+        email = (data.get("email") or "").strip().lower()
+        if not email:
             raise HTTPException(status_code=400, detail="An email is required.")
-
-        if data.get("role") not in roles.ROLES:
+        role = data.get("role")
+        if role not in roles.ROLES:
             raise HTTPException(
                 status_code=400,
                 detail="Role must be one of: %s." % ", ".join(roles.ROLES),
             )
 
-        password = data.get("password_hash") or ""
-        if len(password) < MIN_SET_PASSWORD:
-            raise HTTPException(
-                status_code=400,
-                detail=f"The password must be at least {MIN_SET_PASSWORD} characters.",
-            )
-        data["password_hash"] = get_password_hash(password)
+        staff = await asyncio.to_thread(self._create_staff, data.get("user_id"), email, role)
+        await self._emit_audit(request, "create", staff.id, {"email": email, "role": role, "user_id": staff.user_id})
+        return staff
 
-        db = SessionLocal()
-        try:
-            taken = (
-                db.query(AdminUser).filter(AdminUser.email == data["email"]).first()
-            )
-        finally:
-            db.close()
-        if taken is not None:
-            raise HTTPException(
-                status_code=400,
-                detail="A staff account already exists for that email.",
-            )
+    def _create_staff(self, user_id, email, role):
+        with self.session_maker(expire_on_commit=False) as db:
+            user = lock_confirmed_user(db, user_id, email)
+            if user is None:
+                raise HTTPException(status_code=400, detail="No active dashboard account matches that ID and email.")
+            taken = db.query(AdminUser.id).filter(or_(AdminUser.email == email, AdminUser.user_id == user.id)).first()
+            if taken:
+                raise HTTPException(status_code=400, detail="A staff account already exists for that email or ID.")
+            staff = AdminUser(email=email, role=role, user_id=user.id)
+            db.add(staff)
+            db.commit()
+            return staff
 
-    def _check_edit(self, data, model, role):
-        """Drop anything but the fields this role may set, then hold the line
-        that at least one superadmin is left able to sign in.
+    async def on_model_change(
+        self, data: dict, model, is_created: bool, request: Request
+    ) -> None:
+        """SQLAdmin edits the attached staff record after this hook returns."""
+        await asyncio.to_thread(self._check_edit, data, model, request)
 
-        A panel that can lock everyone out of itself is a panel whose recovery
-        is a shell on the box, which is the thing this view exists to avoid.
-        """
-        allowed = roles.editable_fields(role, self.model.__name__)
+    def _check_edit(self, data, model, request):
+        db = object_session(model)
+        linked_id, email = model.user_id, model.email
+        enabling = bool(data.get("is_active"))
+        if enabling:
+            if lock_confirmed_user(db, linked_id, email) is None:
+                raise HTTPException(status_code=400, detail="No active dashboard account matches that ID and email.")
+        elif linked_id is not None:
+            lock_user(db, linked_id)
+        # Bootstrap can link an older staff record that has no dashboard account to lock.
+        db.refresh(model, with_for_update=enabling or linked_id is None)
+        if (model.user_id, model.email) != (linked_id, email):
+            raise HTTPException(status_code=409, detail="The linked dashboard account changed. Reload this form.")
+        remember(request, data, model, False)
+        allowed = roles.editable_fields(request.session.get(ROLE_KEY), self.model.__name__)
         refused = [
             key
             for key, value in data.items()
@@ -1239,12 +1230,14 @@ class AdminUserAdmin(RoleScopedView, model=AdminUser):
             if key not in allowed:
                 data.pop(key)
 
-        if data.get("is_active") is False and model.role == roles.SUPERADMIN:
-            if not _other_active_superadmins(object_session(model), model):
-                raise HTTPException(
-                    status_code=400,
-                    detail="This is the last superadmin who can still sign in.",
-                )
+        if (
+            not data.get("is_active", True)
+            and model.is_active
+            and linked_id is not None
+            and model.role == roles.SUPERADMIN
+            and not _other_active_superadmins(db, model)
+        ):
+            raise HTTPException(status_code=400, detail="This is the last superadmin who can still sign in.")
 
 
 class PlanMovesView(BaseView):
@@ -1279,6 +1272,7 @@ class PlanMovesView(BaseView):
 
     @staticmethod
     def _allowed(request: Request) -> bool:
+        """Apply the same tier-edit permission used by the individual account form."""
         return "tier" in roles.editable_fields(request.session.get(ROLE_KEY), "User")
 
     @expose("/plan-moves", methods=["GET", "POST"])
@@ -1296,19 +1290,19 @@ class PlanMovesView(BaseView):
         on_plan = (request.query_params.get("plan") or "").strip()
 
         if request.method == "POST":
+            if not _same_origin(request):
+                return Response("Forbidden", status_code=403)
             form = await request.form()
-            if form.get("intent") == "move_picked":
-                kind, message = self._move_picked(request, form)
-            else:
-                kind, message = await self._move(request)
+            kind, message = await asyncio.to_thread(self._move, request, form)
             kept = {key: value for key, value in (("q", search), ("plan", on_plan)) if value}
             query = urlencode({**kept, "notice": message, "notice_kind": kind})
             return RedirectResponse(request.url.replace(query=query), status_code=303)
 
         db = SessionLocal()
         try:
+            listed = db.query(User).filter(User.trashed_at.is_(None))
             counts = dict(
-                db.query(User.tier, func.count(User.id)).group_by(User.tier).all()
+                listed.with_entities(User.tier, func.count(User.id)).group_by(User.tier).all()
             )
             plans = [
                 {
@@ -1319,7 +1313,6 @@ class PlanMovesView(BaseView):
                 }
                 for plan in db.query(Plan).order_by(Plan.sort_order, Plan.id).all()
             ]
-            listed = db.query(User)
             if search:
                 wanted = search.lower()
                 listed = listed.filter(
@@ -1357,102 +1350,88 @@ class PlanMovesView(BaseView):
             },
         )
 
-    def _move_picked(self, request: Request, form):
-        """Put the ticked accounts onto one plan, whatever plans they were on.
-
-        Checked against the same rule as every other plan change, and recorded
-        per account, because the trail is read by asking what happened to one.
-        """
+    def _move(self, request: Request, form):
+        """Move selected accounts or a whole plan, skipping tiers managed by Stripe."""
         if not self._allowed(request):
             return "error", "Your role cannot change plans."
 
         target = str(form.get("to_plan") or "").strip()
-        picked = []
-        for raw in form.getlist("row_ids"):
-            try:
-                picked.append(uuid.UUID(str(raw)))
-            except ValueError:
-                continue
-        if not picked:
-            return "info", "No account was ticked, so nothing was moved."
-        if not target:
-            return "error", "Choose the plan to move the ticked accounts to."
+        if form.get("intent") == "move_picked":
+            picked = set()
+            for raw in form.getlist("row_ids"):
+                try:
+                    picked.add(uuid.UUID(str(raw)))
+                except ValueError:
+                    continue
+            if not picked:
+                return "info", "No account was ticked, so nothing was moved."
+            if not target:
+                return "error", "Choose the plan to move the ticked accounts to."
+            source = None
+            selection = User.id.in_(picked)
+        else:
+            source = str(form.get("from_plan") or "").strip()
+            if not source or not target:
+                return "error", "Choose the plan to move from and the plan to move to."
+            if source == target:
+                return "info", "Those are the same plan, so nothing was moved."
+            selection = User.tier == source
 
-        db = SessionLocal()
-        try:
-            if not billing.assignable(db, target):
+        with SessionLocal() as db:
+            selected = db.query(User).filter(selection, User.trashed_at.is_(None))
+            # Billing writers lock the owner before touching a subscription or its plan.
+            accounts = selected.order_by(User.id).with_for_update().all()
+            if not billing.assignable(db, target, lock=True):
                 return "error", f"{target} is archived or does not exist, so nobody can be put on it."
-            accounts = db.query(User).filter(User.id.in_(picked)).all()
-            moved = [(str(user.id), user.tier) for user in accounts if user.tier != target]
+            if not accounts:
+                if source:
+                    return "info", f"No account outside the trash is on {source}."
+                return "info", "No ticked account is available."
+            # This statement gets a fresh snapshot after every account lock has been granted.
+            live = User.subscriptions.any(Subscription.status.in_(payments.LIVE))
+            subscribed = {user_id for (user_id,) in selected.with_entities(User.id).filter(live)}
+            unavailable = len(picked) - len(accounts) if source is None else 0
+            moved = []
+            staying = skipped = 0
             for user in accounts:
-                user.tier = target
+                if user.id in subscribed:
+                    skipped += 1
+                elif user.tier == target:
+                    staying += 1
+                else:
+                    moved.append((str(user.id), user.tier))
+                    user.tier = target
             db.commit()
-            staying = len(accounts) - len(moved)
-        finally:
-            db.close()
 
-        for user_id, source in moved:
+        for user_id, previous in moved:
             _record_action(
                 request, "update", "User", user_id,
-                {"tier": target, "moved_from": source, "moved_in_bulk": True},
+                {"tier": target, "moved_from": previous, "moved_in_bulk": True},
             )
-        if not moved:
+        if staying and not moved and not skipped and not unavailable:
             return "info", f"Every ticked account was already on {target}."
         count = len(moved)
-        message = f"Moved {count} account{'' if count == 1 else 's'} to {target}."
+        origin = f" from {source}" if source else ""
+        message = f"Moved {count} account{'' if count == 1 else 's'}{origin} to {target}."
         if staying:
             message += f" {staying} {'was' if staying == 1 else 'were'} already on it."
-        return "success", message
-
-    async def _move(self, request: Request):
-        """Put every account on one plan onto another.
-
-        The target is checked against the same rule the user form uses, so a
-        plan nobody may be assigned to cannot be reached from here either. The
-        move is recorded per account rather than as one entry, because the trail
-        is read by asking what happened to an account.
-        """
-        if not self._allowed(request):
-            return "error", "Your role cannot change plans."
-
-        form = await request.form()
-        source = str(form.get("from_plan") or "").strip()
-        target = str(form.get("to_plan") or "").strip()
-        if not source or not target:
-            return "error", "Choose the plan to move from and the plan to move to."
-        if source == target:
-            return "info", "Those are the same plan, so nothing was moved."
-
-        db = SessionLocal()
-        try:
-            if not billing.assignable(db, target):
-                return "error", f"{target} is archived or does not exist, so nobody can be put on it."
-            accounts = db.query(User).filter(User.tier == source).all()
-            if not accounts:
-                return "info", f"No account is on {source}."
-            moved = [(str(user.id), user.email) for user in accounts]
-            for user in accounts:
-                user.tier = target
-            db.commit()
-        finally:
-            db.close()
-
-        for user_id, _email in moved:
-            _record_action(
-                request, "update", "User", user_id,
-                {"tier": target, "moved_from": source, "moved_in_bulk": True},
+        if unavailable:
+            noun = "account is" if unavailable == 1 else "accounts are"
+            message += f" {unavailable} ticked {noun} no longer available."
+        if skipped:
+            message += (
+                f" Skipped {skipped} account{'' if skipped == 1 else 's'} with a live Stripe subscription."
+                " Account owners can change these plans in Manage billing."
             )
-        count = len(moved)
-        return "success", f"Moved {count} account{'' if count == 1 else 's'} from {source} to {target}."
+        return ("success" if moved else "info"), message
 
 
 class AccountTrashView(BaseView):
     """Putting accounts in the trash, and emptying it by hand.
 
-    Trashing removes nothing: the account is locked out and everything it owns
-    stays where it is, so restoring puts it back exactly. Deleting for good is
-    only offered from the trash, which makes it two deliberate steps, and the
-    trash never empties itself.
+    Trashing locks the account out and keeps its data. Staff can restore it
+    until permanent deletion starts removing plot files. The trash never
+    empties itself.
     """
 
     name = "Account trash"
@@ -1476,20 +1455,23 @@ class AccountTrashView(BaseView):
 
     @expose("/account-trash", methods=["GET", "POST"])
     async def account_trash(self, request: Request):
+        """List accounts and apply staff actions without holding the event loop."""
         if not self._allowed(request):
             return Response("Forbidden", status_code=403)
 
         search = (request.query_params.get("q") or "").strip()
         if request.method == "POST":
+            if not _same_origin(request):
+                return Response("Forbidden", status_code=403)
             form = await request.form()
-            kind, message = self._act(request, form)
+            kind, message = await asyncio.to_thread(self._act, request, form)
             kept = {"q": search} if search else {}
             query = urlencode({**kept, "notice": message, "notice_kind": kind})
             return RedirectResponse(request.url.replace(query=query), status_code=303)
 
         db = SessionLocal()
         try:
-            listed = db.query(User).filter(User.trashed_at.is_(None))
+            listed = db.query(User).filter(User.trashed_at.is_(None), User.plot_removal_started_at.is_(None))
             if search:
                 wanted = search.lower()
                 listed = listed.filter(
@@ -1519,6 +1501,9 @@ class AccountTrashView(BaseView):
                         "email": user.email,
                         "when": user.trashed_at.strftime("%Y-%m-%d %H:%M"),
                         "by": user.trashed_by or "unknown",
+                        "removal_started": user.plot_removal_started_at is not None,
+                        "deletion_pending": user.deletion_requested_at is not None,
+                        "deletion_due": account_deletion.final(user, user.trashed_at),
                         "goes_with": [ws.slug for ws in state["leaving_with"]],
                         "blocked_by": [ws.slug for ws, _ in state["blockers"]],
                     }
@@ -1548,6 +1533,7 @@ class AccountTrashView(BaseView):
                 continue
         if not picked:
             return "info", "No account was ticked, so nothing was changed."
+        picked = list(dict.fromkeys(picked))
         if intent in ("trash", "restore"):
             if not permissions.has(request, permissions.TRASH_ACCOUNTS):
                 return "error", "You have not been given permission to trash or restore accounts."
@@ -1563,35 +1549,59 @@ class AccountTrashView(BaseView):
         return f"{count} account{'' if count == 1 else 's'}"
 
     def _trash(self, request: Request, picked):
+        """Move each selected account once and audit the rows that changed."""
         staff = request.session.get(EMAIL_KEY)
         db = SessionLocal()
         try:
-            moved = []
-            for user in db.query(User).filter(User.id.in_(picked)).all():
-                if account_deletion.trash(db, user, staff):
-                    moved.append((str(user.id), user.email))
+            moved, protected = [], []
+            for user_id in picked:
+                try:
+                    email = account_deletion.trash(db, user_id, staff)
+                except account_deletion.ActiveStaff as exc:
+                    db.rollback()
+                    protected.append(str(exc))
+                    continue
+                if email is not None:
+                    moved.append((str(user_id), email))
         finally:
             db.close()
         for user_id, email in moved:
             _record_action(request, "update", "User", user_id, {"trashed": True, "email": email})
+        if protected:
+            message = f"Stop staff access for {', '.join(protected)} before moving those accounts to the trash."
+            if moved:
+                return "info", f"Moved {self._counted(len(moved))} to the trash. {message}"
+            return "error", message
         if not moved:
-            return "info", "Those accounts were already in the trash."
+            return "info", "None of those accounts could be moved to the trash."
         return "success", f"Moved {self._counted(len(moved))} to the trash. Nothing was deleted."
 
     def _restore(self, request: Request, picked):
+        """Restore untouched accounts and report any whose files may already be gone."""
         db = SessionLocal()
         try:
-            back = []
-            for user in db.query(User).filter(User.id.in_(picked)).all():
-                if account_deletion.restore(db, user):
-                    back.append((str(user.id), user.email))
+            back, blocked = [], []
+            for user_id in picked:
+                try:
+                    email = account_deletion.restore(db, user_id)
+                except account_deletion.RemovalStarted as exc:
+                    db.rollback()
+                    blocked.append(str(exc))
+                    continue
+                if email is not None:
+                    back.append((str(user_id), email))
         finally:
             db.close()
         for user_id, email in back:
             _record_action(request, "update", "User", user_id, {"trashed": False, "email": email})
+        if blocked:
+            message = f"Plot removal has started for {', '.join(blocked)}. These accounts cannot be restored."
+            if back:
+                return "info", f"Restored {self._counted(len(back))}. {message}"
+            return "error", message
         if not back:
             return "info", "None of those accounts was in the trash."
-        return "success", f"Restored {self._counted(len(back))}. They can sign in again."
+        return "success", f"Restored {self._counted(len(back))}."
 
     def _delete(self, request: Request, picked):
         """Remove accounts that are already in the trash, one at a time.
@@ -1604,34 +1614,34 @@ class AccountTrashView(BaseView):
         gone, stayed = 0, []
         db = SessionLocal()
         try:
-            ids = [
-                row[0]
-                for row in db.query(User.id).filter(User.id.in_(picked), User.trashed_at.isnot(None)).all()
-            ]
-            for user_id in ids:
-                user = db.get(User, user_id)
+            for user_id in picked:
+                user = account_deletion.lock_trashed(db, user_id)
                 if user is None:
                     continue
                 email = user.email
                 try:
-                    account_deletion.remove(
+                    result = account_deletion.remove(
                         db, user, "deleted from the trash by staff", staff_id, staff_email
                     )
-                    gone += 1
+                    if result is not None:
+                        gone += 1
+                except account_deletion.ActiveStaff:
+                    db.rollback()
+                    stayed.append(f"{email} still has staff access")
                 except account_deletion.StillNeeded as exc:
                     db.rollback()
                     stayed.append(f"{email} still owns {exc}, which other people use")
                 except activity.FilesKept:
                     db.rollback()
-                    stayed.append(f"{email}: its plot files could not be removed, try again")
+                    stayed.append(f"{email}: plot removal did not finish, retry Delete for good")
                 except (payments.PaymentsDown, payments.PaymentsOff):
                     db.rollback()
                     stayed.append(f"{email}: its paid plan could not be cancelled, try again")
         finally:
             db.close()
-        if not ids:
+        if not gone and not stayed:
             return "error", "Only accounts in the trash can be deleted for good."
-        message = f"Deleted {self._counted(gone)} for good." if gone else "Nothing was deleted."
+        message = f"Deleted {self._counted(gone)} for good." if gone else "No account was deleted."
         if stayed:
             message += " Kept: " + "; ".join(stayed) + "."
         return ("success" if gone and not stayed else "info" if gone else "error"), message
@@ -1836,9 +1846,8 @@ class LimitBypassView(BaseView):
 class JanitorView(BaseView):
     """Leftovers worth a look, on one page.
 
-    Staff only, and the purge is narrower still: reading across every workspace
-    at once is a wide view of other people's data, and deleting what it finds is
-    irreversible.
+    Support and above only: it reads across every workspace at once, which is a
+    wider view of other people's data than a viewer is given anywhere else.
     """
 
     name = "Cleanup"
@@ -1877,7 +1886,10 @@ class JanitorView(BaseView):
 
         section = request.query_params.get("section")
         if request.method == "POST":
-            kind, message = await self._act(request, section)
+            if not _same_origin(request):
+                return Response("Forbidden", status_code=403)
+            form = await request.form()
+            kind, message = await asyncio.to_thread(self._act, request, section, form)
             query = {"notice": message, "notice_kind": kind}
             if section:
                 query["section"] = section
@@ -1890,9 +1902,7 @@ class JanitorView(BaseView):
         if section in leftovers.SECTIONS:
             return await self._leftover_page(request, leftovers.SECTIONS[section])
         return await self.templates.TemplateResponse(
-            request,
-            self.template,
-            {"may_purge": role == roles.SUPERADMIN},
+            request, self.template, {"may_purge": role == roles.SUPERADMIN}
         )
 
     async def _keys_page(self, request: Request, may_revoke: bool):
@@ -1943,42 +1953,36 @@ class JanitorView(BaseView):
             },
         )
 
-    async def _act(self, request: Request, section=None):
-        """Work out which action a submitted form asked for, and run it."""
-        form = await request.form()
+    def _act(self, request: Request, section, form):
+        """Run the requested cleanup and its audit writes on the worker thread."""
         if section in leftovers.SECTIONS:
-            return await self._clear(request, leftovers.SECTIONS[section], form)
+            return self._clear(request, leftovers.SECTIONS[section], form)
         if form.get("revoke_one"):
-            return await self._revoke(request, [str(form["revoke_one"])])
+            return self._revoke(request, [str(form["revoke_one"])])
         if form.get("notify_one"):
-            return await self._notify(request, [str(form["notify_one"])])
+            return self._notify(request, [str(form["notify_one"])])
         intent = form.get("intent")
         chosen = [str(key_id) for key_id in form.getlist("key_ids")]
         if intent == "revoke":
             single = str(form.get("key_id") or "")
             if not chosen and not single:
                 return "error", "Select at least one key first."
-            return await self._revoke(request, chosen or [single])
+            return self._revoke(request, chosen or [single])
         if intent == "revoke_all":
-            return await self._revoke(request, None)
+            return self._revoke(request, None)
         if intent == "notify":
-            return await self._notify(request, chosen)
+            return self._notify(request, chosen)
         if intent == "revoke_due":
-            db = SessionLocal()
-            try:
-                due = janitor.due_key_ids(db)
-            finally:
-                db.close()
-            if not due:
-                return "info", "No key is past its notice yet."
-            return await self._revoke(request, due)
-        return await self._purge(request)
+            return self._revoke(request, due_only=True)
+        if not section and form.get("workspace_id"):
+            return self._purge(request, form)
+        return "error", "Nothing was changed."
 
     @staticmethod
     def _may_touch_keys(request: Request) -> bool:
         return "is_active" in roles.editable_fields(request.session.get(ROLE_KEY), "APIKey")
 
-    async def _revoke(self, request: Request, key_ids):
+    def _revoke(self, request: Request, key_ids=None, *, due_only=False):
         """Switch off unused API keys: the ones named, or every one listed.
 
         Open to any role that may switch a key off from the API keys view, since
@@ -1988,22 +1992,25 @@ class JanitorView(BaseView):
         """
         if not self._may_touch_keys(request):
             return "error", "Your role cannot revoke keys."
-        db = SessionLocal()
-        try:
-            revoked = janitor.revoke_unused_keys(db, key_ids)
-        finally:
-            db.close()
+
+        with SessionLocal() as db:
+            if due_only:
+                revoked = janitor.revoke_due_keys(db, automatic=False)
+            else:
+                revoked = janitor.revoke_unused_keys(db, key_ids)
         for revoked_id, _name in revoked:
             _record_action(
                 request, "update", "APIKey", revoked_id,
                 {"is_active": False, "revoked_from": "cleanup"},
             )
         if not revoked:
+            if due_only:
+                return "info", "No key is past its notice yet."
             return "info", "Nothing was revoked. The key may have been used since the page loaded."
         count = len(revoked)
         return "success", f"Revoked {count} unused key{'' if count == 1 else 's'}."
 
-    async def _notify(self, request: Request, key_ids):
+    def _notify(self, request: Request, key_ids):
         """Email the owners of these unused keys that they will be revoked.
 
         A key only counts as warned once its owner's message was accepted by the
@@ -2016,14 +2023,8 @@ class JanitorView(BaseView):
         if not key_ids:
             return "error", "Select at least one key first."
 
-        def warn():
-            db = SessionLocal()
-            try:
-                return janitor.notify_owners(db, key_ids, outbound.send)
-            finally:
-                db.close()
-
-        warned, unreachable = await asyncio.to_thread(warn)
+        with SessionLocal() as db:
+            warned, unreachable = janitor.notify_owners(db, key_ids, outbound.send)
         for warned_id, _name in warned:
             _record_action(
                 request, "notify", "APIKey", warned_id,
@@ -2039,10 +2040,10 @@ class JanitorView(BaseView):
         if unreachable:
             parts.append("Could not email " + ", ".join(sorted(unreachable)) + "; their keys were not marked.")
         if not parts:
-            return "info", "Nothing was sent. The keys may have been used since the page loaded."
+            return "info", "No unused keys needed a new notice."
         return ("error" if unreachable else "success"), " ".join(parts)
 
-    async def _clear(self, request: Request, leftover, form):
+    def _clear(self, request: Request, leftover, form):
         """Delete rows from one leftover list: one, the selected, or all of them.
 
         Open to roles that may remove that model outright. The list is found
@@ -2069,7 +2070,7 @@ class JanitorView(BaseView):
             return "info", f"Nothing was deleted. The {leftover.singular} may have changed since the page loaded."
         return "success", f"Deleted {leftover.count(len(removed))}."
 
-    async def _purge(self, request: Request):
+    def _purge(self, request: Request, form):
         """Remove one workspace that has served its time in the trash.
 
         The only thing in the panel that destroys a row, so it is the narrowest
@@ -2081,7 +2082,6 @@ class JanitorView(BaseView):
         if request.session.get(ROLE_KEY) != roles.SUPERADMIN:
             return "error", "Only a superadmin can purge a workspace."
 
-        form = await request.form()
         raw_id = str(form.get("workspace_id", ""))
         db = SessionLocal()
         try:
@@ -2192,9 +2192,7 @@ def _audit_subject(model, name):
     """Name the row an entry is about, falling back to its id.
 
     An entry outlives what it describes, which is the point of keeping one, so
-    a row that has since been deleted still has to render. A purge writes the
-    slug into its own changes for exactly that reason, and it is used here when
-    the workspace itself is long gone.
+    a row that has since been deleted still has to render.
     """
     if not model.row_id:
         return "unknown"
@@ -2216,9 +2214,6 @@ def _audit_subject(model, name):
         return label
 
     changes = model.changes or {}
-    recorded = changes.get("purged_from_trash")
-    if recorded:
-        return f"{recorded} (purged)"
     email, username = changes.get("email"), changes.get("username")
     named = f"{email} ({username})" if email and username else email or username
     deleting = str(model.action or "").lower() == "delete"
@@ -2317,7 +2312,6 @@ VIEWS = (
     APIKeyAdmin,
     ContactMessageAdmin,
     WorkspaceInviteAdmin,
-    SharedLinkAdmin,
     AdminUserAdmin,
     PlanAdmin,
     AdminActionAdmin,
@@ -2329,7 +2323,6 @@ _CARDS = (
     ("Workspaces", Workspace, "workspace"),
     ("Memberships", Membership, "membership"),
     ("API keys", APIKey, "api-key"),
-    ("Shared links", SharedLink, "shared-link"),
     ("Staff", AdminUser, "admin-user"),
 )
 
@@ -2521,7 +2514,7 @@ def _favicon_data_uri():
 
 def mount_admin(app, secret_key, base_url="/admin"):
     """Attach the admin panel to a FastAPI app."""
-    admin = Admin(
+    admin = StaffPanel(
         app=app,
         engine=engine,
         base_url=base_url,
@@ -2530,6 +2523,9 @@ def mount_admin(app, secret_key, base_url="/admin"):
         templates_dir=os.path.join(os.path.dirname(__file__), "templates"),
         authentication_backend=StaffAuth(secret_key=secret_key, path=base_url),
         audit_backend=StaffAuditBackend(SessionLocal, SESSION_KEY, EMAIL_KEY),
+    )
+    admin.templates.env.globals["staff_renew_interval_ms"] = max(
+        1000, min(10 * 60_000, settings.ACCESS_TOKEN_EXPIRE_MINUTES * 30_000)
     )
     admin.templates.env.globals["overview_cards"] = overview_cards
     admin.templates.env.globals["admin_environment"] = admin_environment

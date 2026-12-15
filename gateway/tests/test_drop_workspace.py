@@ -74,7 +74,7 @@ def _trash(db_session, workspace, days):
 
 def test_purging_the_trash_removes_the_files_first(client, make_user, make_workspace, db_session, monkeypatch):
     dropped = []
-    monkeypatch.setattr(janitor, "drop_workspace", lambda wid: dropped.append(wid))
+    monkeypatch.setattr(activity, "drop_workspace", lambda wid: dropped.append(wid))
     workspace = make_workspace(make_user())
     _trash(db_session, workspace, janitor.TRASH_DAYS + 1)
 
@@ -89,7 +89,7 @@ def test_a_purge_that_cannot_reach_the_instances_keeps_the_rows(
     def refuse(_wid):
         raise activity.FilesKept("visdom-2 did not answer")
 
-    monkeypatch.setattr(janitor, "drop_workspace", refuse)
+    monkeypatch.setattr(activity, "drop_workspace", refuse)
     workspace = make_workspace(make_user())
     _trash(db_session, workspace, janitor.TRASH_DAYS + 1)
 

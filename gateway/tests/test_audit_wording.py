@@ -10,8 +10,16 @@ import pytest
 from app.admin import wording
 
 CASES = [
+    (
+        "delete",
+        "Workspace",
+        {"purged_from_trash": "old-lab"},
+        "x",
+        "Deleted workspace old-lab for good, from the trash.",
+    ),
     ("update", "user", {"is_active": False, "was": {"is_active": True}}, "a@x.io", "Suspended account a@x.io."),
     ("update", "user", {"is_active": True}, "a@x.io", "Switched account a@x.io back on."),
+    ("sign_in", "AdminUser", None, "a@x.io", "Signed in."),
     (
         "update",
         "user",
@@ -42,13 +50,16 @@ CASES = [
         "Deleted account a@x.io for good (deleted from the trash by staff), with its workspace lab.",
     ),
     ("edit", "Workspace", {"is_active": False}, "vision", "Suspended workspace vision."),
+    ("edit", "Workspace", {"is_active": True}, "vision", "Switched workspace vision back on."),
+    ("update", "APIKey", {"is_active": False}, "training (a@x.io)", "Revoked API key training (a@x.io)."),
     (
-        "delete",
-        "Workspace",
-        {"purged_from_trash": "old-lab"},
-        "x",
-        "Deleted workspace old-lab for good, from the trash.",
+        "update",
+        "Membership",
+        {"role": "viewer", "was": {"role": "member"}},
+        "a@x.io in lab",
+        "Changed a@x.io in lab to viewer.",
     ),
+    ("delete", "Membership", {}, "a@x.io in lab", "Deleted membership a@x.io in lab."),
     (
         "update",
         "APIKey",
@@ -77,6 +88,13 @@ CASES = [
         "s@x.io",
         "Added staff account s@x.io as support.",
     ),
+    (
+        "update",
+        "StaffGrant",
+        {"granted": True, "permission": "See the audit trail", "to": "every admin"},
+        "see_audit",
+        "Gave every admin permission to see the audit trail.",
+    ),
     ("update", "PlatformSwitch", {"is_on": True}, "bypass_limits", "Switched the limit bypass on for every account."),
     (
         "update",
@@ -92,6 +110,20 @@ CASES = [
         "vision",
         "Deleted shared link vision from the cleanup page.",
     ),
+    (
+        "delete",
+        "SharedLink",
+        {"workspace": "vision", "issued_to": "anyone", "deleted_from": "cleanup"},
+        "old-link-id",
+        "Deleted shared link for anyone in workspace vision from the cleanup page.",
+    ),
+    (
+        "delete",
+        "WorkspaceInvite",
+        {"workspace": "vision", "email": "member@example.org", "deleted_from": "cleanup"},
+        "old-invite-id",
+        "Deleted invite for member@example.org in workspace vision from the cleanup page.",
+    ),
 ]
 
 
@@ -104,7 +136,7 @@ def test_each_kind_of_change_reads_as_a_sentence(action, model, changes, subject
 def test_no_sentence_shows_raw_values(action, model, changes, subject, expected):
     line = wording.sentence(action, model, changes, subject)
     for mark in ("{", "}", "_", "True", "False", "None"):
-        assert mark not in line.replace(subject, "").replace("bypass_limits", "")
+        assert mark not in line.replace(subject, "")
 
 
 def test_an_unknown_kind_of_change_still_reads(admin=None):

@@ -8,7 +8,7 @@ import uuid
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -16,6 +16,13 @@ from sqlalchemy.orm import Session
 from app import account_deletion, invites, password_reset, payments
 from app import email as outbound
 from app.admin.activity import evict_workspace
+from app.admin.identity import (
+    STAFF_MIN_PASSWORD,
+    STAFF_SESSION_COOKIE,
+    active_staff,
+    record_sign_in,
+    staff_password_too_short,
+)
 from app.config import settings
 from app.dependencies import (
     commit_or_conflict,
@@ -28,6 +35,7 @@ from app.dependencies import (
 )
 from app.models import APIKey, Membership, Plan, User, WorkspaceInvite, utcnow
 from app.schemas import (
+    MIN_PASSWORD_LENGTH,
     AccountDeletionRequest,
     DeletionPreview,
     DeletionScheduled,
@@ -41,6 +49,7 @@ from app.schemas import (
     UserCreate,
     UsernameAvailabilityResponse,
     UsernameUpdate,
+    UserProfile,
     UserResponse,
 )
 from app.security import (
@@ -60,6 +69,7 @@ from app.username import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+_STAFF_PASSWORD_DETAIL = f"Staff accounts need a password of at least {STAFF_MIN_PASSWORD} characters."
 
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
@@ -192,7 +202,12 @@ def login(
     Returns an access token in the JSON body and sets the refresh token in an HTTP-only cookie.
     """
     user = db.query(User).filter(User.email == form_data.username.strip().lower()).first()
-    if not user or not verify_password(form_data.password, user.password_hash):
+    if user is not None and verify_password(form_data.password, user.password_hash):
+        # A password reset, trash action or erasure may have raced the password check.
+        user = account_deletion.lock_user(db, user.id, User.password_hash == user.password_hash)
+    else:
+        user = None
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password.",
@@ -213,9 +228,11 @@ def login(
 
     cancelled = account_deletion.cancel(user)
     user.last_login_at = utcnow()
+    if settings.ADMIN_ENABLED:
+        record_sign_in(db, user)
+    claims = session_claims(user)
     db.commit()
 
-    claims = session_claims(user)
     access_token = create_access_token(data=claims)
     refresh_token = create_refresh_token(data=claims)
 
@@ -271,6 +288,7 @@ def refresh_session(request: Request, response: Response, db: Session = Depends(
             detail="This session has been logged out.",
         )
 
+    # Rotate both access and refresh tokens
     claims = session_claims(user)
     new_access_token = create_access_token(data=claims)
     new_refresh_token = create_refresh_token(data=claims)
@@ -308,10 +326,12 @@ def _users_logging_out(db: Session, request: Request) -> list[User]:
 def _clear_session_cookies(response: Response) -> None:
     response.delete_cookie(key="refresh_token", path="/api/v1/auth")
     response.delete_cookie(key="session_token", path="/")
+    response.delete_cookie(key=STAFF_SESSION_COOKIE, path="/admin")
+    response.delete_cookie(key="session", path="/admin")  # Older console sessions used this name.
 
 
 @router.post("/logout")
-def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+def logout(request: Request, response: Response, db: Session = Depends(get_db), return_to_login: bool = False):
     """Clears the session cookies and revokes the tokens already issued.
 
     Bumping `token_version` is what actually ends the session, since every path
@@ -336,6 +356,10 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
         _clear_session_cookies(response)
         return response
 
+    if return_to_login:
+        response = RedirectResponse("/login", status_code=303)
+        _clear_session_cookies(response)
+        return response
     _clear_session_cookies(response)
     return {"detail": "Successfully logged out"}
 
@@ -365,7 +389,11 @@ def forgot_password(body: PasswordResetRequest, db: Session = Depends(get_db)):
 @router.post("/reset-password")
 def reset_password(body: PasswordResetConfirm, db: Session = Depends(get_db)):
     """Set a new password from an emailed link, signing out every session."""
-    if password_reset.redeem(db, body.token, body.password) is None:
+    try:
+        user = password_reset.redeem(db, body.token, body.password)
+    except password_reset.StaffPasswordTooShort:
+        raise HTTPException(status_code=422, detail=_STAFF_PASSWORD_DETAIL) from None
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This reset link is invalid or has expired. Ask for a new one.",
@@ -397,16 +425,88 @@ def change_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The new password is the same as the current one.",
         )
+    current_user = account_deletion.lock_user(
+        db, current_user.id,
+        User.password_hash == current_user.password_hash,
+        User.token_version == current_user.token_version,
+        User.is_active.is_(True),
+    )
+    if current_user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in again to change your password.")
+    if staff_password_too_short(db, current_user, body.new_password):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_STAFF_PASSWORD_DETAIL)
 
     current_user.password_hash = get_password_hash(body.new_password)
     current_user.token_version = (current_user.token_version or 0) + 1
     password_reset.spend_all(db, current_user)
+    claims = session_claims(current_user)
     db.commit()
 
-    claims = session_claims(current_user)
     access_token = create_access_token(data=claims)
     _open_session(response, access_token, create_refresh_token(data=claims))
     return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.get("/verify")
+def verify_session(request: Request, db: Session = Depends(get_db)):
+    """auth_request target for the nginx reverse proxy. Returns 200 when the
+    caller presents either a valid `session_token` cookie (browser read path) or
+    a valid `X-API-KEY` (programmatic write path), and 401 otherwise. This is a
+    coarse "is this a legitimate caller?" gate; the precise workspace + role check
+    is done separately by the visdom resolve endpoints.
+
+    Both paths resolve against the database so that logging out, or revoking a
+    key, actually closes the gate. Note that nginx caches this response per
+    credential, so a revoked session keeps passing until that entry expires."""
+    user = user_for_access_token(db, request.cookies.get("session_token"))
+    if user is not None and user.is_active:
+        return {"status": "ok", "auth": "session"}
+
+    if resolve_active_api_key(db, request.headers.get("X-API-KEY")) is not None:
+        return {"status": "ok", "auth": "api_key"}
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="No valid session or API key.",
+    )
+
+
+@router.get("/me", response_model=UserProfile)
+def get_user_profile(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Returns the current authenticated user's profile info."""
+    profile = UserResponse.model_validate(current_user).model_dump()
+    is_staff = active_staff(db, current_user.id) is not None
+    return {
+        **profile,
+        "has_staff_access": settings.ADMIN_ENABLED and is_staff,
+        "password_min_length": STAFF_MIN_PASSWORD if is_staff else MIN_PASSWORD_LENGTH,
+    }
+
+@router.get("/key-check")
+def check_api_key(
+    workspace_id: uuid.UUID | None = None,
+    key_record: APIKey = Depends(get_api_key),
+    db: Session = Depends(get_db),
+):
+    """
+    Verifies an API key and returns the owner details. If a workspace_id is
+    supplied, additionally enforces the key's workspace-scope binding for that
+    workspace: a workspace-scoped key is rejected (403) for any workspace it is
+    not bound to, and any key is rejected if its owner has lost access there.
+    """
+    response = {
+        "status": "authenticated",
+        "email": key_record.owner.email,
+        "key_name": key_record.name,
+        "scope": key_record.scope,
+    }
+
+    if workspace_id is not None:
+        enforce_api_key_workspace_scope(db, key_record, workspace_id)
+        response["workspace_id"] = str(workspace_id)
+        response["workspace_access"] = "granted"
+
+    return response
 
 
 def _preview(db: Session, user: User) -> dict:
@@ -469,69 +569,20 @@ def request_account_deletion(
 
     try:
         delete_after = account_deletion.request(db, current_user)
+    except account_deletion.ActiveStaff as exc:
+        raise HTTPException(status_code=409, detail="Stop staff access before deleting this account.") from exc
     except (payments.PaymentsDown, payments.PaymentsOff) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Your paid plan could not be stopped, so the account was not deleted. Try again shortly.",
         ) from exc
+    if delete_after is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The account changed. Sign in again before requesting deletion.",
+        )
     for ws in preview["leaving_with"]:
         evict_workspace(ws.slug, "this account is being deleted")
 
     _clear_session_cookies(response)
     return {"delete_after": delete_after}
-
-
-@router.get("/verify")
-def verify_session(request: Request, db: Session = Depends(get_db)):
-    """auth_request target for the nginx reverse proxy. Returns 200 when the
-    caller presents either a valid `session_token` cookie (browser read path) or
-    a valid `X-API-KEY` (programmatic write path), and 401 otherwise. This is a
-    coarse "is this a legitimate caller?" gate; the precise workspace + role check
-    is done separately by the visdom resolve endpoints.
-
-    Both paths resolve against the database so that logging out, or revoking a
-    key, actually closes the gate. Note that nginx caches this response per
-    credential, so a revoked session keeps passing until that entry expires."""
-    user = user_for_access_token(db, request.cookies.get("session_token"))
-    if user is not None and user.is_active:
-        return {"status": "ok", "auth": "session"}
-
-    if resolve_active_api_key(db, request.headers.get("X-API-KEY")) is not None:
-        return {"status": "ok", "auth": "api_key"}
-
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="No valid session or API key.",
-    )
-
-
-@router.get("/me", response_model=UserResponse)
-def get_user_profile(current_user: User = Depends(get_current_user)):
-    """Returns the current authenticated user's profile info."""
-    return current_user
-
-@router.get("/key-check")
-def check_api_key(
-    workspace_id: uuid.UUID | None = None,
-    key_record: APIKey = Depends(get_api_key),
-    db: Session = Depends(get_db),
-):
-    """
-    Verifies an API key and returns the owner details. If a workspace_id is
-    supplied, additionally enforces the key's workspace-scope binding for that
-    workspace: a workspace-scoped key is rejected (403) for any workspace it is
-    not bound to, and any key is rejected if its owner has lost access there.
-    """
-    response = {
-        "status": "authenticated",
-        "email": key_record.owner.email,
-        "key_name": key_record.name,
-        "scope": key_record.scope,
-    }
-
-    if workspace_id is not None:
-        enforce_api_key_workspace_scope(db, key_record, workspace_id)
-        response["workspace_id"] = str(workspace_id)
-        response["workspace_access"] = "granted"
-
-    return response

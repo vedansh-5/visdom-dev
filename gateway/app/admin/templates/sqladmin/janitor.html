@@ -2,7 +2,7 @@
 
 {% block content_header %}
 <h1 class="ap-page-title">Cleanup</h1>
-<div class="ap-page-subtitle">Leftovers worth a look. Nothing here is removed automatically.</div>
+<div class="ap-page-subtitle">Review unused keys, leftover workspace records and accounts scheduled for deletion.</div>
 {% endblock %}
 
 {% block content %}
@@ -89,7 +89,7 @@
     color: var(--ap-ink-soft);
   }
 
-  .ap-purge {
+  .ap-manage {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
@@ -119,7 +119,6 @@
   .ap-manage-link:hover {
     text-decoration: underline;
   }
-
   .ap-purge-btn:hover {
     background: #a4262c;
     border-color: #a4262c;
@@ -145,7 +144,7 @@
         {% endfor %}
       </ul>
       {% if may_purge and section.purgeable %}
-      <div class="ap-purge">
+      <div class="ap-manage">
         {% for item in section.purgeable %}
         <form method="post">
           <input type="hidden" name="workspace_id" value="{{ item.id }}">
@@ -160,7 +159,7 @@
       <div class="ap-empty">Nothing to clean up here.</div>
       {% endif %}
       {% if section.manage %}
-      <div class="ap-purge">
+      <div class="ap-manage">
         <a class="ap-manage-link" href="?section={{ section.manage.section }}">{{ section.manage.label }} &rarr;</a>
       </div>
       {% endif %}
