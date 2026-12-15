@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 from app.username import USERNAME_PATTERN as _USERNAME_RE
 
 USERNAME_PATTERN = _USERNAME_RE.pattern
+MIN_PASSWORD_LENGTH = 6
 
 
 class UserBase(BaseModel):
@@ -25,7 +26,7 @@ class UserBase(BaseModel):
 
 
 class UserCreate(UserBase):
-    password: str = Field(..., min_length=6, max_length=100)
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=100)
     username: Optional[str] = Field(default=None, pattern=USERNAME_PATTERN)
 
 
@@ -38,6 +39,11 @@ class UserResponse(UserBase):
     last_login_at: Optional[datetime.datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class UserProfile(UserResponse):
+    has_staff_access: bool
+    password_min_length: int
 
 
 class UsernameUpdate(BaseModel):
@@ -63,12 +69,12 @@ class PasswordResetRequested(BaseModel):
 
 class PasswordChange(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=100)
-    new_password: str = Field(..., min_length=6, max_length=100)
+    new_password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=100)
 
 
 class PasswordResetConfirm(BaseModel):
     token: str = Field(..., min_length=1, max_length=200)
-    password: str = Field(..., min_length=6, max_length=100)
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=100)
 
 
 class AccountDeletionRequest(BaseModel):
