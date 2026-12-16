@@ -2,13 +2,13 @@ name: Sync with fossasia and deploy
 
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "23 6 * * *"
   workflow_dispatch:
     inputs:
       deploy:
         description: "Redeploy the test deployment after the sync"
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: sync-and-deploy
@@ -22,6 +22,7 @@ env:
 
 jobs:
   sync:
+    if: github.event.repository.fork
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -29,8 +30,10 @@ jobs:
     outputs:
       behind: ${{ steps.merge.outputs.behind }}
       branch: ${{ steps.merge.outputs.branch }}
+      sha: ${{ steps.merge.outputs.sha }}
+      upstream: ${{ steps.merge.outputs.upstream }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
@@ -42,34 +45,43 @@ jobs:
           git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM}.git"
           git fetch --no-tags upstream main
-          behind=$(git rev-list --count HEAD..upstream/main)
+          upstream=$(git rev-parse upstream/main)
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          behind=$(git rev-list --count "HEAD..$upstream")
           echo "behind=$behind" >> "$GITHUB_OUTPUT"
           if [ "$behind" = "0" ]; then
-            echo "The fork has everything on ${UPSTREAM} main. Nothing to merge." >> "$GITHUB_STEP_SUMMARY"
+            echo "Fork main already contains ${UPSTREAM} at $upstream." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          branch="sync/fossasia-$(date -u +%Y-%m-%d-%H%M)"
+          branch="sync/fossasia-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           git checkout -b "$branch"
-          if ! git merge --no-ff --signoff -m "Merge fossasia main into the fork" upstream/main; then
+          if ! git merge --no-ff --signoff -m "Merge fossasia main into the fork" "$upstream"; then
+            if git diff --quiet --diff-filter=U; then
+              echo "::error::Git could not create the sync commit. See the merge output above."
+              exit 1
+            fi
+            echo "::error::The upstream merge has conflicts. See the run summary and deploy/SYNC.md."
             {
-              echo "The merge of ${UPSTREAM} main has conflicts in:"
+              echo "The merge of ${UPSTREAM} at $upstream has conflicts in:"
               git diff --name-only --diff-filter=U | sed 's/^/- /'
               echo
-              echo "Nothing was pushed and nothing was deployed. Merge by hand."
+              echo "Main and the deployment are unchanged. Follow the conflict steps in deploy/SYNC.md."
             } >> "$GITHUB_STEP_SUMMARY"
             git merge --abort
             exit 1
           fi
           git push origin "$branch"
-          echo "Merged $behind new commit(s) from ${UPSTREAM} main into $branch." >> "$GITHUB_STEP_SUMMARY"
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Testing $sha on $branch with $behind new commit(s) through ${UPSTREAM} at $upstream." >> "$GITHUB_STEP_SUMMARY"
 
   checks:
     needs: sync
-    if: needs.sync.outputs.behind != '0'
+    if: needs.sync.outputs.sha != ''
     uses: ./.github/workflows/ci.yml
     with:
-      ref: ${{ needs.sync.outputs.branch }}
+      ref: ${{ needs.sync.outputs.sha }}
 
   promote:
     needs: [sync, checks]
@@ -78,7 +90,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
@@ -86,10 +98,22 @@ jobs:
       - name: Move main to the checked merge
         env:
           BRANCH: ${{ needs.sync.outputs.branch }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream }}
         run: |
-          git push origin "origin/${BRANCH}:refs/heads/main"
+          if [ "$(git rev-parse "origin/$BRANCH")" != "$SHA" ]; then
+            echo "::error::The sync branch changed during CI. Run the sync again."
+            exit 1
+          fi
+          git merge-base --is-ancestor "$UPSTREAM_SHA" "$SHA"
+          git push origin "$SHA:refs/heads/main"
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$main" != "$SHA" ]; then
+            echo "::error::Fork main does not match the tested merge. Skipping deployment."
+            exit 1
+          fi
+          echo "Verified fork main at $main includes ${UPSTREAM} at $UPSTREAM_SHA." >> "$GITHUB_STEP_SUMMARY"
           git push origin --delete "$BRANCH"
-          echo "main is now at $(git rev-parse --short "origin/${BRANCH}")." >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: [sync, promote]
