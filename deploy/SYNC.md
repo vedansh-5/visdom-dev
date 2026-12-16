@@ -1,21 +1,36 @@
 # Keeping the fork current and redeploying
 
-The workflow `.github/workflows/sync-and-deploy.yml` brings the fork's `main` up to date with `fossasia/visdom-dev` and, if you want, redeploys the test deployment. It runs every Monday at 06:00 UTC and can be started by hand from the Actions tab.
+The workflow `.github/workflows/sync-and-deploy.yml` checks `fossasia/visdom-dev` every day at 06:23 UTC. It brings commits that reached upstream `main` into the fork's `main` and preserves changes already merged on the fork. Open pull requests wait for review and merge in their own repository.
+
+For an immediate sync, open **Actions → Sync with fossasia and deploy → Run workflow** on the fork. Choose `main` and leave **Redeploy the test deployment** unchecked. No server credentials are needed for a sync.
 
 ## What it does
 
-1. Fetches `fossasia/visdom-dev` main. If the fork already has everything, it stops.
-2. Merges it into a `sync/fossasia-<date>` branch with a merge commit. It is a merge and not a rebase on purpose: a rebase would rewrite the fork's history and need a force push. A squash would hide that the fork has the upstream commits.
-3. If the merge has conflicts, nothing is pushed and the run fails. The conflicting files are listed in the run summary. Merge by hand.
-4. Runs the whole CI workflow on the merged branch.
-5. If CI is green, moves `main` forward to the merged branch (a fast-forward, never forced) and deletes the sync branch.
-6. Redeploys when asked to (see below).
+1. Fetches upstream `main` and records its commit ID. When the fork already contains that commit, the summary confirms it and the merge and CI steps are skipped.
+2. Creates a merge commit on a temporary `sync/fossasia-<run>-<attempt>` branch. Its two parents preserve both histories.
+3. Runs the full CI suite against that exact commit. A conflict or failed check leaves `main` unchanged.
+4. Checks that the candidate still matches the tested commit and contains the upstream commit. Advances fork `main` with a normal fast-forward push. If either branch changed during CI, check the logs and run the sync again.
+5. Reads back the remote `main` commit before deleting the temporary branch or deploying. The run summary lists both commit IDs.
 
-Nothing is ever pushed to fossasia. It is only read.
+All pushes go to the fork. To verify independently, fetch the fork and run `git merge-base --is-ancestor <upstream-commit> origin/main` with the upstream commit from the summary. Exit status zero means that commit is in the fork.
+
+## When the merge conflicts
+
+The run summary lists the conflicting files. Resolve them on a separate branch in a clean checkout with `origin` pointing to the fork.
+
+```bash
+git fetch origin main
+git switch -c sync/resolve-upstream origin/main
+git fetch --no-tags https://github.com/fossasia/visdom-dev.git main
+git merge --no-ff --no-commit FETCH_HEAD
+git diff --name-only --diff-filter=U
+```
+
+Review each conflict, stage the resolved files and run the tests. Finish with `git commit -s` and `git push -u origin HEAD`. Open a PR against the fork's `main` and use **Create a merge commit** to keep the upstream history. A squash or rebase loses the link to the original commits and can cause the same conflicts on the next run. Run the sync again to verify.
 
 ## Redeploying
 
-A manual run has a "Redeploy the test deployment" box, on by default. A manual run redeploys even when there was nothing new to merge. The Monday run only redeploys when the repository variable `DEPLOY_ENABLED` is `true` and something was merged.
+To redeploy manually, check **Redeploy the test deployment**. This also works when the fork is already current. A scheduled run redeploys only after a verified update and only when the repository variable `DEPLOY_ENABLED` is `true`.
 
 The deploy job connects to the VM over SSH and runs `git fetch origin && git merge --ff-only origin/main && docker compose build && docker compose up -d` in `DEPLOY_PATH`.
 
@@ -27,8 +42,8 @@ Set these in Settings, Secrets and variables, Actions:
 | `DEPLOY_USER` | secret | the SSH user |
 | `DEPLOY_SSH_KEY` | secret | the private half of a key made only for this |
 | `DEPLOY_KNOWN_HOSTS` | secret | the output of `ssh-keyscan -t ed25519 <host>` |
-| `DEPLOY_PATH` | variable | the checkout on the VM, for example `~/app/visdom-dev` |
-| `DEPLOY_ENABLED` | variable | `true` to redeploy on the Monday run |
+| `DEPLOY_PATH` | variable | absolute path to the checkout on the VM, for example `/srv/visdom-dev` |
+| `DEPLOY_ENABLED` | variable | `true` to redeploy after scheduled updates |
 
 Make the key on your own machine, add its public half to `~/.ssh/authorized_keys` on the VM, and paste the private half into the secret:
 
