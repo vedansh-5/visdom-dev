@@ -109,8 +109,8 @@
     gap: 12px;
     padding: 16px 18px;
     font-size: 13px;
-    color: var(--ap-ink-soft);
-    border-bottom: 1px solid var(--ap-hairline);
+    color: var(--vis-text-muted);
+    border-bottom: 1px solid var(--vis-border);
   }
   .ap-account-filters > label, .ap-date-filter { display: grid; gap: 5px; min-width: 0; flex: 1 1 136px; }
   .ap-date-filter { position: relative; }
@@ -121,7 +121,7 @@
     padding: 0;
     border: 0;
     background: none;
-    color: var(--ap-blue);
+    color: var(--vis-brand);
   }
   .ap-date-filter:has(option[value=""]:checked) button { display: none; }
   .ap-account-filters .ap-account-query { flex: 2 1 196px; }
@@ -130,24 +130,30 @@
     min-width: 0;
     padding: 6px 10px;
     height: 36px;
-    border: 1px solid var(--ap-hairline);
-    border-radius: var(--ap-radius-sm);
-    color: var(--ap-ink);
-    background-color: var(--ap-surface);
+    border: 1px solid var(--vis-border);
+    border-radius: var(--vis-radius-2);
+    color: var(--vis-text);
+    background-color: var(--vis-bg-surface);
     font-size: 14px;
   }
-  .ap-account-card :focus-visible { outline: 2px solid var(--ap-blue); outline-offset: 2px; }
-  .ap-account-filters .ap-apply, .ap-account-filters .ap-apply:hover {
+  .ap-account-card :focus-visible { outline: 2px solid var(--vis-focus-ring); outline-offset: 2px; }
+  .ap-account-filters .ap-apply {
     height: 36px;
-    background: var(--ap-blue);
-    color: var(--ap-surface);
+    background: var(--vis-brand);
+    color: var(--vis-text-on-accent);
+    border-color: var(--vis-brand);
+  }
+  .ap-account-filters .ap-apply:hover:not(:disabled) {
+    background: var(--vis-brand-hover);
+    border-color: var(--vis-brand-hover);
+    color: var(--vis-text-on-accent);
   }
   .ap-reset { line-height: 36px; }
   .ap-sort { white-space: nowrap; color: inherit; }
   .ap-sort i { margin-left: 3px; font-size: 11px; opacity: .65; }
-  .ap-sort:hover, th[aria-sort] .ap-sort, .ap-account-pages a, .ap-reset { color: var(--ap-blue); }
+  .ap-sort:hover, th[aria-sort] .ap-sort, .ap-account-pages a, .ap-reset { color: var(--vis-brand); }
   .ap-account-card time { white-space: nowrap; cursor: help; }
-  .ap-account-pages { border: 0; border-top: 1px solid var(--ap-hairline); align-items: center; }
+  .ap-account-pages { border: 0; border-top: 1px solid var(--vis-border); align-items: center; }
   .ap-account-pages span { margin-right: auto; }
   .ap-account-card .table :is(th,td) { padding-inline: 12px; }
   .ap-account-card .table td:first-child { padding-left: 18px; }

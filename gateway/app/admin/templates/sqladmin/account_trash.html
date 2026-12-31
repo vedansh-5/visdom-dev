@@ -12,31 +12,31 @@
 <style>
   .ap-trash-title { font-size: 16px; font-weight: 600; margin: 0 0 10px; }
   .ap-trash-list { scroll-margin-top: calc(var(--ap-chrome-height) + 18px); margin-bottom: 28px; }
-  .ap-trash-list summary { cursor: pointer; color: var(--ap-blue); }
+  .ap-trash-list summary { cursor: pointer; color: var(--vis-brand); }
   .ap-trash-list summary + p { margin: 8px 0 0; }
   .ap-trash-scroll { max-height: min(65vh, 640px); overflow: auto; }
-  .ap-trash-scroll thead th { position: sticky; top: 0; background: var(--ap-surface); z-index: 1; }
+  .ap-trash-scroll thead th { position: sticky; top: 0; background: var(--vis-bg-surface); z-index: 1; }
   .ap-trash-scroll tr:has(input:enabled) { cursor: pointer; }
-  .ap-trash-scroll tr:has(input:checked) { background: var(--ap-blue-soft); }
+  .ap-trash-scroll tr:has(input:checked) { background: var(--vis-accent-subtle); }
   .ap-trash-scroll input:disabled { cursor: not-allowed; }
   .ap-trash-scroll td:has(input) { width: 48px; }
-  .ap-trash-scroll small { display: block; color: var(--ap-ink-soft); }
+  .ap-trash-scroll small { display: block; color: var(--vis-text-muted); }
   .ap-trash-impact { min-width: 160px; overflow-wrap: anywhere; }
   .ap-trash-list .ap-bulk { gap: 10px; }
-  .ap-trash-tip { padding: 12px 18px; border-top: 1px solid var(--ap-hairline); }
+  .ap-trash-tip { padding: 12px 18px; border-top: 1px solid var(--vis-border); }
   .ap-trash-list .ap-bulk output { font-weight: 600; font-size: 13px; }
-  .ap-trash-count { margin-left: auto; color: var(--ap-ink-soft); font-size: 13px; }
+  .ap-trash-count { margin-left: auto; color: var(--vis-text-muted); font-size: 13px; }
   .ap-trash-review {
     border: 0;
-    color: var(--ap-ink);
+    color: var(--vis-text);
     max-height: 90dvh;
     margin: auto;
     inset: 0;
     width: min(420px, 100% - 32px);
   }
-  .ap-trash-review::backdrop { background: rgba(16, 24, 40, .45); }
+  .ap-trash-review::backdrop { background: var(--vis-scrim); }
   .ap-trash-review ul { padding: 0; list-style: none; max-height: 36dvh; overflow: auto; }
-  .ap-trash-review li { padding: 6px 0; border-top: 1px solid var(--ap-hairline); overflow-wrap: anywhere; }
+  .ap-trash-review li { padding: 6px 0; border-top: 1px solid var(--vis-border); overflow-wrap: anywhere; }
 </style>
 
 <div class="col-12">
