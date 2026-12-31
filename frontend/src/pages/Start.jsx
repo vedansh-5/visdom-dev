@@ -79,7 +79,7 @@ const Start = () => {
               <li data-reveal className="st-field">
                 <h3>Send a plot.</h3>
                 <div className="st-card">
-                  <code>vis.line(X=[step], Y=[loss])</code><span>Append a loss value at each step.</span>
+                  <code>vis.line(X=[step], Y=[loss], win="loss", update="append")</code><span>Append a loss value at each step.</span>
                 </div>
               </li>
               <li data-reveal className="st-field">
@@ -95,7 +95,7 @@ const Start = () => {
             </ol>
             <details data-reveal className="st-script">
               <summary>Show the complete Python example</summary>
-              <pre className="st-code" tabIndex="0" aria-label="Connect your script to Visdom"><code>{plotSnippet()}</code></pre>
+              <pre className="st-code" aria-label="Connect your script to Visdom"><code>{plotSnippet()}</code></pre>
             </details>
           </div>
         </section>

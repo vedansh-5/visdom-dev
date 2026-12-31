@@ -17,7 +17,7 @@ it('links home from the header and groups public destinations in the footer', ()
   mount();
   expect(within(screen.getByRole('banner')).getByRole('link', { name: 'Visdom home' })).toHaveAttribute('href', '/');
   const footer = within(screen.getByRole('contentinfo'));
-  for (const [name, path] of [['Pricing', '/pricing'], ['Privacy', '/privacy'], ['Terms', '/terms'], ['Contact us', '/contact']]) {
+  for (const [name, path] of [['Quickstart', 'https://github.com/fossasia/visdom-dev/blob/main/TESTER_QUICKSTART.md'], ['Privacy', '/privacy'], ['Cookies', '/cookies'], ['Contact us', '/contact'], ['Pricing', '/pricing'], ['Terms', '/terms']]) {
     expect(footer.getByRole('link', { name })).toHaveAttribute('href', path);
   }
   expect(footer.getAllByRole('heading').map(heading => heading.textContent)).toEqual(['Product', 'Open source', 'Legal']);
@@ -88,12 +88,20 @@ it.each([
   await user.click(close);
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(trigger).toHaveFocus();
+
+  await user.click(trigger);
+  await user.click(panel);
+  expect(panel.open).toBe(false);
+
+  await user.click(trigger);
+  await user.click(within(panel).getByRole('link', { name: action }));
+  expect(panel.open).toBe(false);
 });
 
 it('keeps public links available while the session is being checked', () => {
   session.loading = true;
   mount();
-  expect(screen.getAllByRole('link', { name: 'Pricing' })).toHaveLength(2);
+  expect(screen.getAllByRole('link', { name: 'Quickstart' })).toHaveLength(2);
   for (const name of ['Sign in', 'Get started', 'Open dashboard']) {
     expect(screen.queryByRole('link', { name })).toBeNull();
   }

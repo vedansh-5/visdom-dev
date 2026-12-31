@@ -27,12 +27,12 @@
   line-height: 1.05;
 }
 
-.st-page a {
+.st-page :where(a) {
   color: inherit;
 }
 
 .st-page :focus-visible {
-  outline: 3px solid var(--pub-blue);
+  outline: 3px solid var(--vis-focus-ring);
   outline-offset: 2px;
 }
 
@@ -42,9 +42,9 @@
   justify-content: center;
   min-height: 44px;
   padding: 0 22px;
-  border-radius: 6px;
+  border-radius: var(--vis-radius-2);
   background: var(--pub-blue);
-  color: var(--pub-white) !important;
+  color: var(--vis-text-on-accent);
   font-weight: 700;
   font-size: 17px;
   text-decoration: none;

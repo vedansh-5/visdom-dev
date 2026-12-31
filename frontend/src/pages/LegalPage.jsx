@@ -19,11 +19,18 @@ const LegalPage = ({ title, sections }) => {
             {section.body.map((line) => (
               <p key={line.slice(0, 40)} className="gc-legal-text">{line}</p>
             ))}
+            {section.reference && (
+              <p className="gc-legal-text">
+                <a href={section.reference.href} referrerPolicy="no-referrer">{section.reference.label}</a>
+              </p>
+            )}
             {section.contact && <p className="gc-legal-text"><Link to="/contact">Contact us</Link></p>}
           </section>
         ))}
         <p className="gc-legal-text">
           <Link to={`/privacy${location.search}`} state={kept}>Privacy</Link>
+          {' · '}
+          <Link to={`/terms${location.search}`} state={kept}>Terms</Link>
           {' · '}
           <Link to={`/cookies${location.search}`} state={kept}>Cookies</Link>
         </p>
