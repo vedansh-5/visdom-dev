@@ -1,6 +1,6 @@
 /* Copyright 2017-present, The Visdom Authors */
 import { useEffect, useRef } from 'react';
-import { Link, Outlet, useLocation } from 'react-router-dom';
+import { Link, matchPath, Outlet, useLocation } from 'react-router-dom';
 import { Menu, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { CONTROLLER } from '../content/legal';
@@ -9,6 +9,7 @@ import '../css/site.css';
 
 const fossasia = 'https://fossasia.org';
 const github = 'https://github.com/fossasia/visdom';
+const quickstart = github + '-dev/blob/main/TESTER_QUICKSTART.md';
 
 function AccountLinks({ children, className }) {
   const { user, loading } = useAuth();
@@ -16,18 +17,21 @@ function AccountLinks({ children, className }) {
   return user ? <Link to="/" className={className}>Open dashboard</Link> : children;
 }
 
-function Navigation({ onNavigate }) {
-  const location = useLocation();
-  const legal = ['/privacy', '/cookies', '/terms'].includes(location.pathname);
-  const search = legal ? location.search : '';
-  const state = legal ? location.state : undefined;
+function PublicLink({ to, ...props }) {
+  const { pathname, search, state } = useLocation();
+  const legal = matchPath('/privacy', pathname) || matchPath('/cookies', pathname) || matchPath('/terms', pathname);
+  return <Link {...props} to={legal ? to + search : to} state={legal ? state : undefined} />;
+}
+
+function Navigation() {
   return (
-    <nav aria-label="Main navigation" className="site-links" onClick={onNavigate}>
+    <nav aria-label="Main navigation" className="site-links">
       <Link to="/pricing">Pricing</Link>
+      <a href={quickstart}>Quickstart</a>
       <a href={github}>GitHub</a>
       <AccountLinks className="site-primary">
-        <Link to={`/login${search}`} state={state}>Sign in</Link>
-        <Link to={`/register${search}`} state={state} className="site-primary">Get started</Link>
+        <PublicLink to="/login">Sign in</PublicLink>
+        <PublicLink to="/register" className="site-primary">Get started</PublicLink>
       </AccountLinks>
     </nav>
   );
@@ -38,12 +42,35 @@ function SiteHeader({ sticky }) {
   const trigger = useRef(null);
 
   useEffect(() => {
+    const panel = menu.current;
     const desktop = window.matchMedia?.('(min-width: 768px)');
     const closeOnResize = () => {
-      if (desktop.matches && menu.current?.open) menu.current.close();
+      if (desktop.matches && panel.open) panel.close();
+    };
+    const closeOnClick = event => {
+      if (event.target === panel || event.target.closest('a[href]')) panel.close();
+    };
+    const keepFocusInside = event => {
+      if (event.key !== 'Tab') return;
+      const links = panel.querySelectorAll('button, a');
+      const first = links[0];
+      const last = links[links.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     desktop?.addEventListener('change', closeOnResize);
-    return () => desktop?.removeEventListener('change', closeOnResize);
+    panel.addEventListener('click', closeOnClick);
+    panel.addEventListener('keydown', keepFocusInside);
+    return () => {
+      desktop?.removeEventListener('change', closeOnResize);
+      panel.removeEventListener('click', closeOnClick);
+      panel.removeEventListener('keydown', keepFocusInside);
+    };
   }, []);
 
   return (
@@ -58,26 +85,12 @@ function SiteHeader({ sticky }) {
       </button>
       <dialog id="site-menu-panel" ref={menu} aria-label="Site menu" onClose={() => {
         if (document.activeElement === document.body || menu.current?.contains(document.activeElement)) trigger.current?.focus();
-      }}
-        onClick={event => { if (event.target === menu.current) menu.current.close(); }}
-        onKeyDown={event => {
-          if (event.key !== 'Tab') return;
-          const links = menu.current.querySelectorAll('button, a');
-          const first = links[0];
-          const last = links[links.length - 1];
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first.focus();
-          }
-        }}>
+      }}>
         <div className="site-menu-inner">
           <button className="site-menu" onClick={() => menu.current.close()}>
             <X size={20} aria-hidden="true" /> Close menu
           </button>
-          <Navigation onNavigate={() => menu.current.close()} />
+          <Navigation />
         </div>
       </dialog>
     </header>
@@ -91,14 +104,15 @@ function SiteFooter() {
         <section>
           <h2>Product</h2>
           <AccountLinks>
-            <Link to="/register">Get started</Link>
-            <Link to="/login">Sign in</Link>
+            <PublicLink to="/register">Get started</PublicLink>
+            <PublicLink to="/login">Sign in</PublicLink>
           </AccountLinks>
           <Link to="/pricing">Pricing</Link>
+          <a href={quickstart}>Quickstart</a>
           <Link to="/contact">Contact us</Link>
         </section>
         <section><h2>Open source</h2><a href={github}>fossasia/visdom</a><a href={github + '-dev'}>fossasia/visdom-dev</a></section>
-        <section><h2>Legal</h2><Link to="/privacy">Privacy</Link><Link to="/cookies">Cookies</Link><Link to="/terms">Terms</Link></section>
+        <section><h2>Legal</h2><PublicLink to="/privacy">Privacy</PublicLink><PublicLink to="/terms">Terms</PublicLink><PublicLink to="/cookies">Cookies</PublicLink></section>
       </div>
       <div className="site-colophon">
         <div>visdom.dev is run by <a href={fossasia} rel="noopener">{CONTROLLER.name}</a>, Singapore.</div>
